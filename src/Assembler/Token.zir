@@ -14,19 +14,17 @@
  * limitations under the License.
  */
 
-#[include "std/str", "src/Common/Source.zir" : *]
+use src::Common::Source::{SourceSpan, Sources};
 
-enum TokenType: u8 {
+pub enum TokenType: u8 {
     Unknown, EndOfFile, NewLine,
 
     Identifier, Number, String, Character,
     Plus, Minus, Mul, Div, Mod, And, Or, Xor, Not, LeftShift, RightShift,
     LeftParen, RightParen, LeftBrace, RightBrace, LeftBracket, RightBracket,
 
-    Comma, Colon, Dollar
-}
+    Comma, Colon, Dollar;
 
-extend TokenType {
     pub fn ToString(this) -> String {
         match this {
             TokenType::Unknown => "Unknown",
@@ -92,14 +90,17 @@ extend TokenType {
     }
 }
 
-class Token {
+pub class Token {
     pub _type: TokenType,
     pub span: SourceSpan;
 
+    Token(&mut this, _type: TokenType, span: SourceSpan) {
+        (this._type, this.span) = (_type, span);
+    }
+
     pub fn Text(&this) -> String {
-        let file = Sources()->File(this.span.file);
-        if file == null { return String(); }
-        String(file->text, this.span.start as usize, (this.span.end - this.span.start) as usize)
+        let Some(file) = Sources().File(this.span.file) else { return String(); };
+        file.text.SubString(this.span.start as usize, (this.span.end - this.span.start) as usize)
     }
 
     pub fn Describe(&this) -> String {

@@ -14,33 +14,34 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "src/Assembler/AST.zir", "src/Common/Object.zir", "src/Common/Logger.zir",
-    "src/Common/Instruction.zir", "src/Common/Section.zir", "src/Common/Symbol.zir", "src/Common/Relocation.zir",
-    "src/Common/NameIndex.zir" : *]
+use src::Assembler::AST::*;
+use src::Assembler::Mnemonic::{Directive, Mnemonic};
+use src::Common::Instruction::*;
+use src::Common::Logger::{LogSeverity, Logger};
+use src::Common::NameIndex::NameIndex;
+use src::Common::Object::Object;
+use src::Common::Relocation::{Relocation, RelocationType};
+use src::Common::Section::{SECTION_COUNT, SectionType};
+use src::Common::Source::SourceSpan;
+use src::Common::Symbol::{BindingType, Symbol};
 
-class Assembler {
-    section: SectionType,
-    sections: Vector<Vector<u8>>,
-    symbols: Vector<Symbol>,
-    symbol_index: NameIndex,
-    relocations: Vector<Relocation>,
-    globals: NameIndex,
-    externs: NameIndex,
-    quiet: bool = false;
+pub class Assembler {
+    section = SectionType::Text,
+    sections = Vector<Vector<u8>>(),
+    symbols = Vector<Symbol>(),
+    symbol_index = NameIndex(),
+    relocations = Vector<Relocation>(),
+    globals = NameIndex(),
+    externs = NameIndex(),
+    quiet = false;
 
-    fn Error(&this, message: *i8, span: SourceSpan) {
+    fn Error(&this, message: &str, span: SourceSpan) {
         if !this.quiet {
             Logger::Log(message, span, LogSeverity::Error);
         }
     }
 
-    fn Error(&this, message: &String, span: SourceSpan) {
-        if !this.quiet {
-            Logger::Log(message, span, LogSeverity::Error);
-        }
-    }
-
-    fn AssembleQuiet(&mut this, node: *ASTExpression) -> u32 {
+    fn AssembleQuiet(&mut this, node: &ASTExpression) -> u32 {
         this.quiet = true;
         let value = this.AssembleExpression(node);
         this.quiet = false;
@@ -67,59 +68,59 @@ class Assembler {
         this.sections[section as usize].Length() as u32
     }
 
-    fn IsRelocatable(&mut this, node: *ASTExpression) -> bool {
-        match node->kind {
+    fn IsRelocatable(&mut this, node: &ASTExpression) -> bool {
+        match node.kind {
             ASTExpressionKind::Identifier => true,
             ASTExpressionKind::Binary => {
-                let binary = node as *ASTBinaryExpression;
-                this.IsRelocatable(binary->left) || this.IsRelocatable(binary->right)
+                let binary = node as &ASTBinaryExpression;
+                this.IsRelocatable(binary.left) || this.IsRelocatable(binary.right)
             },
-            ASTExpressionKind::Unary => this.IsRelocatable((node as *ASTUnaryExpression)->operand),
+            ASTExpressionKind::Unary => this.IsRelocatable((node as &ASTUnaryExpression).operand),
             _ => false
         }
     }
 
-    fn RelocationSymbol(&mut this, node: *ASTExpression) -> String {
-        if node->kind == ASTExpressionKind::Identifier {
-            return (node as *ASTIdentifierExpression)->name;
+    fn RelocationSymbol(&mut this, node: &ASTExpression) -> String {
+        if node.kind == ASTExpressionKind::Identifier {
+            return (node as &ASTIdentifierExpression).name.Copy();
         }
 
-        this.Error("A relocatable expression must be a single symbol.", node->span);
+        this.Error("A relocatable expression must be a single symbol.", node.span);
         String()
     }
 
-    fn AssembleCSRExpression(&mut this, node: *ASTExpression) -> u32 {
-        if node->kind == ASTExpressionKind::Identifier {
-            let &value = (node as *ASTIdentifierExpression)->name;
+    fn AssembleCSRExpression(&mut this, node: &ASTExpression) -> u32 {
+        if node.kind == ASTExpressionKind::Identifier {
+            let &value = (node as &ASTIdentifierExpression).name;
 
-            if value == "status" { 0 }
-            else if value == "ienable" { 1 }
-            else if value == "ipending" { 2 }
-            else if value == "epc" { 3 }
-            else if value == "cause" { 4 }
-            else if value == "vector" { 5 }
-            else if value == "scratch" { 6 }
-            else if value == "badaddr" { 7 }
-            else if value == "ptbase" { 8 }
-            else if value == "asid" { 9 }
-            else if value == "tlbflush" { 10 }
-            else if value == "cycle" { 16 }
-            else if value == "instret" { 17 }
-            else if value == "time" { 18 }
-            else if value == "coreid" { 19 }
-            else {
-                this.AssembleExpression(node)
+            match value {
+                "status" => 0,
+                "ienable" => 1,
+                "ipending" => 2,
+                "epc" => 3,
+                "cause" => 4,
+                "vector" => 5,
+                "scratch" => 6,
+                "badaddr" => 7,
+                "ptbase" => 8,
+                "asid" => 9,
+                "tlbflush" => 10,
+                "cycle" => 16,
+                "instret" => 17,
+                "time" => 18,
+                "coreid" => 19,
+                _ => this.AssembleExpression(node)
             }
         } else {
             this.AssembleExpression(node)
         }
     }
 
-    fn AssembleCSRImmediate(&mut this, node: *ASTExpression) -> u32 {
+    fn AssembleCSRImmediate(&mut this, node: &ASTExpression) -> u32 {
         let value = this.AssembleExpression(node);
 
         if value > CSR_IMMEDIATE_MASK {
-            this.Error("CSR immediate must be between 0 and 31.", node->span);
+            this.Error("CSR immediate must be between 0 and 31.", node.span);
         }
 
         value & CSR_IMMEDIATE_MASK
@@ -129,46 +130,46 @@ class Assembler {
         (opcode as u32 << OPCODE_SHIFT) | (destination << REG0_SHIFT) | ((source & CSR_IMMEDIATE_MASK) << REG1_SHIFT) | (csr & IMM16_MASK)
     }
 
-    fn AssembleExpression(&mut this, node: *ASTExpression) -> u32 {
-        match node->kind {
+    fn AssembleExpression(&mut this, node: &ASTExpression) -> u32 {
+        match node.kind {
             ASTExpressionKind::Address => this.GetSectionSize(this.section),
             ASTExpressionKind::Literal => {
-                let literal = node as *ASTLiteral;
+                let literal = node as &ASTLiteral;
 
-                match literal->kind {
-                    ASTLiteralKind::Integer => (literal as *ASTIntegerLiteral)->value,
-                    ASTLiteralKind::Character => (literal as *ASTCharacterLiteral)->value,
+                match literal.kind {
+                    ASTLiteralKind::Integer => (literal as &ASTIntegerLiteral).value,
+                    ASTLiteralKind::Character => (literal as &ASTCharacterLiteral).value,
                     ASTLiteralKind::String => {
-                        this.Error("A string literal cannot be used as a value.", node->span);
+                        this.Error("A string literal cannot be used as a value.", node.span);
                         0
                     }
                 }
             },
-            ASTExpressionKind::Register => (node as *ASTRegisterExpression)->index,
+            ASTExpressionKind::Register => (node as &ASTRegisterExpression).index,
             ASTExpressionKind::Identifier => {
-                let &value = (node as *ASTIdentifierExpression)->name;
+                let &value = (node as &ASTIdentifierExpression).name;
 
-                if let Option<usize>::Some(index) = this.symbol_index.Find(value) {
+                if let Some(index) = this.symbol_index.Find(value) {
                     return this.symbols[index].offset;
                 }
 
                 if !this.externs.Contains(value) {
-                    this.Error("Unknown identifier: '" + value + "'.", node->span);
+                    this.Error("Unknown identifier: '" + value + "'.", node.span);
                 }
 
                 0
             },
             ASTExpressionKind::Binary => {
-                let binary = node as *ASTBinaryExpression;
-                let left = this.AssembleExpression(binary->left);
-                let right = this.AssembleExpression(binary->right);
+                let binary = node as &ASTBinaryExpression;
+                let left = this.AssembleExpression(binary.left);
+                let right = this.AssembleExpression(binary.right);
 
-                if (binary->kind == ASTBinaryKind::Divide || binary->kind == ASTBinaryKind::Modulo) && right == 0 {
-                    this.Error("Division by zero.", node->span);
+                if (binary.kind == ASTBinaryKind::Divide || binary.kind == ASTBinaryKind::Modulo) && right == 0 {
+                    this.Error("Division by zero.", node.span);
                     return 0;
                 }
 
-                match binary->kind {
+                match binary.kind {
                     ASTBinaryKind::Add => left + right,
                     ASTBinaryKind::Subtract => left - right,
                     ASTBinaryKind::Multiply => left * right,
@@ -182,10 +183,10 @@ class Assembler {
                 }
             },
             ASTExpressionKind::Unary => {
-                let unary = node as *ASTUnaryExpression;
-                let operand = this.AssembleExpression(unary->operand);
+                let unary = node as &ASTUnaryExpression;
+                let operand = this.AssembleExpression(unary.operand);
 
-                match unary->kind {
+                match unary.kind {
                     ASTUnaryKind::Negate => 0 - operand,
                     ASTUnaryKind::Not => !operand
                 }
@@ -193,11 +194,11 @@ class Assembler {
         }
     }
 
-    fn Alignment(&mut this, node: *ASTExpression) -> u32 {
+    fn Alignment(&mut this, node: &ASTExpression) -> u32 {
         let align = this.AssembleExpression(node);
 
         if align == 0 {
-            this.Error("Alignment must be greater than zero.", node->span);
+            this.Error("Alignment must be greater than zero.", node.span);
             return 1;
         }
 
@@ -272,10 +273,10 @@ class Assembler {
         }
     }
 
-    fn MeasureDirective(&mut this, directive: *ASTDirectiveStatement, section_sizes: &mut Vector<u32>) {
-        let &operands = directive->operands;
+    fn MeasureDirective(&mut this, directive: &ASTDirectiveStatement, section_sizes: &mut Vector<u32>) {
+        let &operands = directive.operands;
 
-        match directive->directive {
+        match directive.directive {
             Directive::Text => {
                 this.section = SectionType::Text;
             },
@@ -293,11 +294,11 @@ class Assembler {
             },
             Directive::String => {
                 for operand in operands {
-                    section_sizes[this.section as usize] += ((operand->expression as *ASTStringLiteral)->value.Length() + 1) as u32;
+                    section_sizes[this.section as usize] += ((operand.expression as &ASTStringLiteral).value.Length() + 1) as u32;
                 }
             },
             Directive::Align => {
-                let align = this.Alignment(operands[0]->expression);
+                let align = this.Alignment(operands[0].expression);
                 let remainder = section_sizes[this.section as usize] % align;
 
                 if remainder != 0 {
@@ -305,17 +306,17 @@ class Assembler {
                 }
             },
             Directive::Space => {
-                section_sizes[this.section as usize] += this.AssembleExpression(operands[0]->expression);
+                section_sizes[this.section as usize] += this.AssembleExpression(operands[0].expression);
             },
             Directive::Global => {
                 for operand in operands {
-                    if operand->expression->kind == ASTExpressionKind::Identifier {
-                        let &value = (operand->expression as *ASTIdentifierExpression)->name;
+                    if operand.expression.kind == ASTExpressionKind::Identifier {
+                        let &value = (operand.expression as &ASTIdentifierExpression).name;
 
                         if !this.globals.Contains(value) {
                             this.globals.Insert(value);
 
-                            if let Option<usize>::Some(index) = this.symbol_index.Find(value) {
+                            if let Some(index) = this.symbol_index.Find(value) {
                                 this.symbols[index].binding = BindingType::Global;
                             }
                         }
@@ -324,8 +325,8 @@ class Assembler {
             },
             Directive::Extern => {
                 for operand in operands {
-                    if operand->expression->kind == ASTExpressionKind::Identifier {
-                        let &value = (operand->expression as *ASTIdentifierExpression)->name;
+                    if operand.expression.kind == ASTExpressionKind::Identifier {
+                        let &value = (operand.expression as &ASTIdentifierExpression).name;
 
                         this.externs.Insert(value);
                     }
@@ -334,18 +335,18 @@ class Assembler {
         }
     }
 
-    fn MeasureInstruction(&mut this, instruction: *ASTInstructionStatement) -> u32 {
-        let &operands = instruction->operands;
+    fn MeasureInstruction(&mut this, instruction: &ASTInstructionStatement) -> u32 {
+        let &operands = instruction.operands;
 
-        if instruction->mnemonic == Mnemonic::La {
+        if instruction.mnemonic == Mnemonic::La {
             return 8;
         }
 
-        if instruction->mnemonic != Mnemonic::Li || this.IsRelocatable(operands[1]->expression) {
-            return if instruction->mnemonic == Mnemonic::Li { 8 } else { 4 };
+        if instruction.mnemonic != Mnemonic::Li || this.IsRelocatable(operands[1].expression) {
+            return if instruction.mnemonic == Mnemonic::Li { 8 } else { 4 };
         }
 
-        let immediate = this.AssembleExpression(operands[1]->expression);
+        let immediate = this.AssembleExpression(operands[1].expression);
 
         if (immediate <= IMM16_SMAX) || (immediate >= IMM16_SMIN) {
             4
@@ -356,10 +357,10 @@ class Assembler {
         }
     }
 
-    fn EmitDirective(&mut this, directive: *ASTDirectiveStatement, offset: u32) {
-        let &operands = directive->operands;
+    fn EmitDirective(&mut this, directive: &ASTDirectiveStatement, offset: u32) {
+        let &operands = directive.operands;
 
-        match directive->directive {
+        match directive.directive {
             Directive::Text => {
                 this.section = SectionType::Text;
             },
@@ -368,37 +369,37 @@ class Assembler {
             },
             Directive::Byte => {
                 for operand in operands {
-                    this.WriteByte(this.section, this.AssembleExpression(operand->expression) as u8);
+                    this.WriteByte(this.section, this.AssembleExpression(operand.expression) as u8);
                 }
             },
             Directive::Half => {
                 for operand in operands {
-                    this.WriteHalf(this.section, this.AssembleExpression(operand->expression) as u16);
+                    this.WriteHalf(this.section, this.AssembleExpression(operand.expression) as u16);
                 }
             },
             Directive::Word => {
                 for operand in operands {
-                    if this.IsRelocatable(operand->expression) {
-                        let label = this.RelocationSymbol(operand->expression);
-                        this.relocations.PushBack(Relocation(this.section, offset, RelocationType::Absolute32, label));
+                    if this.IsRelocatable(operand.expression) {
+                        let label = this.RelocationSymbol(operand.expression);
+                        this.relocations.PushBack(Relocation(this.section, offset, RelocationType::Absolute32, &label));
                         this.WriteWord(this.section, 0);
                     } else {
-                        this.WriteWord(this.section, this.AssembleExpression(operand->expression));
+                        this.WriteWord(this.section, this.AssembleExpression(operand.expression));
                     }
                 }
             },
             Directive::String => {
                 for operand in operands {
-                    let &value = (operand->expression as *ASTStringLiteral)->value;
+                    let &value = (operand.expression as &ASTStringLiteral).value;
 
                     for i in 0..value.Length() {
-                        this.WriteByte(this.section, value.Data()[i] as u8);
+                        this.WriteByte(this.section, value[i]);
                     } this.WriteByte(this.section, 0);
                 }
             },
             Directive::Align => {
                 this.quiet = true;
-                let align = this.Alignment(operands[0]->expression);
+                let align = this.Alignment(operands[0].expression);
                 this.quiet = false;
                 let remainder = offset % align;
 
@@ -409,7 +410,7 @@ class Assembler {
                 }
             },
             Directive::Space => {
-                for _ in 0..this.AssembleQuiet(operands[0]->expression) {
+                for _ in 0..this.AssembleQuiet(operands[0].expression) {
                     this.WriteByte(this.section, 0);
                 }
             },
@@ -417,9 +418,9 @@ class Assembler {
         }
     }
 
-    fn EmitInstruction(&mut this, instruction: *ASTInstructionStatement, mut offset: u32) {
-        let mnemonic = instruction->mnemonic;
-        let &operands = instruction->operands;
+    fn EmitInstruction(&mut this, instruction: &ASTInstructionStatement, mut offset: u32) {
+        let mnemonic = instruction.mnemonic;
+        let &operands = instruction.operands;
         let remainder = offset % 4;
 
         if remainder != 0 {
@@ -429,26 +430,26 @@ class Assembler {
         }
 
         if mnemonic == Mnemonic::La {
-            let register = this.AssembleExpression(operands[0]->expression);
-            let label = this.RelocationSymbol(operands[1]->expression);
+            let register = this.AssembleExpression(operands[0].expression);
+            let label = this.RelocationSymbol(operands[1].expression);
             this.WriteWord(this.section, (Opcode::AUIPC as u32 << OPCODE_SHIFT) | (register << REG0_SHIFT) | (0 & IMM21_MASK));
             this.WriteWord(this.section, (Opcode::ADDI as u32 << OPCODE_SHIFT) | (register << REG0_SHIFT) | (register << REG1_SHIFT) | (0 & IMM16_MASK));
-            this.relocations.PushBack(Relocation(this.section, offset, RelocationType::PCRelativeUpper21, label));
-            this.relocations.PushBack(Relocation(this.section, offset + 4, RelocationType::PCRelativeLower11, label));
+            this.relocations.PushBack(Relocation(this.section, offset, RelocationType::PCRelativeUpper21, &label));
+            this.relocations.PushBack(Relocation(this.section, offset + 4, RelocationType::PCRelativeLower11, &label));
             return;
         }
 
         if mnemonic == Mnemonic::Li {
-            let register = this.AssembleExpression(operands[0]->expression);
+            let register = this.AssembleExpression(operands[0].expression);
 
-            if this.IsRelocatable(operands[1]->expression) {
-                let label = this.RelocationSymbol(operands[1]->expression);
+            if this.IsRelocatable(operands[1].expression) {
+                let label = this.RelocationSymbol(operands[1].expression);
                 this.WriteWord(this.section, (Opcode::LUI as u32 << OPCODE_SHIFT) | (register << REG0_SHIFT) | (0 & IMM21_MASK));
                 this.WriteWord(this.section, (Opcode::ORI as u32 << OPCODE_SHIFT) | (register << REG0_SHIFT) | (register << REG1_SHIFT) | (0 & IMM16_MASK));
-                this.relocations.PushBack(Relocation(this.section, offset, RelocationType::AbsoluteUpper21, label));
-                this.relocations.PushBack(Relocation(this.section, offset + 4, RelocationType::AbsoluteLower11, label));
+                this.relocations.PushBack(Relocation(this.section, offset, RelocationType::AbsoluteUpper21, &label));
+                this.relocations.PushBack(Relocation(this.section, offset + 4, RelocationType::AbsoluteLower11, &label));
             } else {
-                let immediate = this.AssembleQuiet(operands[1]->expression);
+                let immediate = this.AssembleQuiet(operands[1].expression);
 
                 if (immediate <= IMM16_SMAX) || (immediate >= IMM16_SMIN) {
                     this.WriteWord(this.section, (Opcode::ADDI as u32 << OPCODE_SHIFT) | (register << REG0_SHIFT) | (0u32 << REG1_SHIFT) | (immediate & IMM16_MASK));
@@ -465,86 +466,90 @@ class Assembler {
 
         let mut opcode = Opcode::NOP;
         let (mut pseudo, mut reverse, mut _zero, mut negative, mut register) = (true, false, true, false, true);
-        if mnemonic == Mnemonic::Mv { (opcode, register) = (Opcode::ADDI, false); }
-        else if mnemonic == Mnemonic::Not { (opcode, _zero, negative, register) = (Opcode::XORI, false, true, false); }
-        else if mnemonic == Mnemonic::Neg { (opcode, reverse) = (Opcode::SUB, true); }
-        else if mnemonic == Mnemonic::Seqz { (opcode, _zero, register) = (Opcode::SLTIU, false, false); }
-        else if mnemonic == Mnemonic::Snez { (opcode, reverse) = (Opcode::SLTU, true); }
-        else if mnemonic == Mnemonic::Sltz { opcode = Opcode::SLT; }
-        else if mnemonic == Mnemonic::Sgtz { (opcode, reverse) = (Opcode::SLT, true); }
-        else { pseudo = false; }
+        match mnemonic {
+            Mnemonic::Mv => { (opcode, register) = (Opcode::ADDI, false); },
+            Mnemonic::Not => { (opcode, _zero, negative, register) = (Opcode::XORI, false, true, false); },
+            Mnemonic::Neg => { (opcode, reverse) = (Opcode::SUB, true); },
+            Mnemonic::Seqz => { (opcode, _zero, register) = (Opcode::SLTIU, false, false); },
+            Mnemonic::Snez => { (opcode, reverse) = (Opcode::SLTU, true); },
+            Mnemonic::Sltz => { opcode = Opcode::SLT; },
+            Mnemonic::Sgtz => { (opcode, reverse) = (Opcode::SLT, true); },
+            _ => { pseudo = false; }
+        }
 
         if pseudo {
-            let destination = this.AssembleExpression(operands[0]->expression);
-            let source = this.AssembleExpression(operands[1]->expression);
-            let other = if _zero { 0 } else if negative { -1 as u32 } else { 1 };
+            let destination = this.AssembleExpression(operands[0].expression);
+            let source = this.AssembleExpression(operands[1].expression);
+            let other = if _zero { 0 } else if negative { -1i32 as u32 } else { 1 };
             let (left, right) = if reverse { (other, source) } else { (source, other) };
             this.WriteWord(this.section, (opcode as u32 << OPCODE_SHIFT) | (destination << REG0_SHIFT) | (left << REG1_SHIFT) | (if register { right << REG2_SHIFT } else { right & IMM16_MASK }));
             return;
         }
 
         pseudo = true;
-        if mnemonic == Mnemonic::Beqz { opcode = Opcode::BEQ; }
-        else if mnemonic == Mnemonic::Bnez { opcode = Opcode::BNE; }
-        else if mnemonic == Mnemonic::Blez { (opcode, reverse) = (Opcode::BGE, true); }
-        else if mnemonic == Mnemonic::Bgez { opcode = Opcode::BGE; }
-        else if mnemonic == Mnemonic::Bltz { opcode = Opcode::BLT; }
-        else if mnemonic == Mnemonic::Bgtz { (opcode, reverse) = (Opcode::BLT, true); }
-        else if mnemonic == Mnemonic::Bgt { (opcode, reverse, _zero) = (Opcode::BLT, true, false); }
-        else if mnemonic == Mnemonic::Ble { (opcode, reverse, _zero) = (Opcode::BGE, true, false); }
-        else if mnemonic == Mnemonic::Bgtu { (opcode, reverse, _zero) = (Opcode::BLTU, true, false); }
-        else if mnemonic == Mnemonic::Bleu { (opcode, reverse, _zero) = (Opcode::BGEU, true, false); }
-        else { pseudo = false; }
+        match mnemonic {
+            Mnemonic::Beqz => { opcode = Opcode::BEQ; },
+            Mnemonic::Bnez => { opcode = Opcode::BNE; },
+            Mnemonic::Blez => { (opcode, reverse) = (Opcode::BGE, true); },
+            Mnemonic::Bgez => { opcode = Opcode::BGE; },
+            Mnemonic::Bltz => { opcode = Opcode::BLT; },
+            Mnemonic::Bgtz => { (opcode, reverse) = (Opcode::BLT, true); },
+            Mnemonic::Bgt => { (opcode, reverse, _zero) = (Opcode::BLT, true, false); },
+            Mnemonic::Ble => { (opcode, reverse, _zero) = (Opcode::BGE, true, false); },
+            Mnemonic::Bgtu => { (opcode, reverse, _zero) = (Opcode::BLTU, true, false); },
+            Mnemonic::Bleu => { (opcode, reverse, _zero) = (Opcode::BGEU, true, false); },
+            _ => { pseudo = false; }
+        }
 
         if pseudo {
             let index: usize = if _zero { 1 } else { 2 };
-            let target = this.AssembleExpression(operands[index]->expression);
+            let target = this.AssembleExpression(operands[index].expression);
 
-            if this.IsRelocatable(operands[index]->expression) {
-                this.relocations.PushBack(Relocation(this.section, offset, RelocationType::Branch16, this.RelocationSymbol(operands[index]->expression)));
+            if this.IsRelocatable(operands[index].expression) {
+                this.relocations.PushBack(Relocation(this.section, offset, RelocationType::Branch16, this.RelocationSymbol(operands[index].expression)));
             }
 
-            let source = this.AssembleExpression(operands[0]->expression);
-            let other = if _zero { 0 } else { this.AssembleExpression(operands[1]->expression) };
+            let source = this.AssembleExpression(operands[0].expression);
+            let other = if _zero { 0 } else { this.AssembleExpression(operands[1].expression) };
             let (left, right) = if reverse { (other, source) } else { (source, other) };
             this.WriteWord(this.section, (opcode as u32 << OPCODE_SHIFT) | (left << REG0_SHIFT) | (right << REG1_SHIFT) | (target & IMM16_MASK));
             return;
         }
 
         if mnemonic == Mnemonic::Csrr {
-            let destination = this.AssembleExpression(operands[0]->expression);
-            this.WriteWord(this.section, this.CSRWord(Opcode::CSRRS, destination, this.AssembleCSRExpression(operands[1]->expression), 0));
+            let destination = this.AssembleExpression(operands[0].expression);
+            this.WriteWord(this.section, this.CSRWord(Opcode::CSRRS, destination, this.AssembleCSRExpression(operands[1].expression), 0));
             return;
         }
 
         if mnemonic == Mnemonic::Csrw || mnemonic == Mnemonic::Csrs || mnemonic == Mnemonic::Csrc {
             let csr_opcode = if mnemonic == Mnemonic::Csrw { Opcode::CSRRW } else if mnemonic == Mnemonic::Csrs { Opcode::CSRRS } else { Opcode::CSRRC };
-            let csr = this.AssembleCSRExpression(operands[0]->expression);
-            this.WriteWord(this.section, this.CSRWord(csr_opcode, 0, csr, this.AssembleExpression(operands[1]->expression)));
+            let csr = this.AssembleCSRExpression(operands[0].expression);
+            this.WriteWord(this.section, this.CSRWord(csr_opcode, 0, csr, this.AssembleExpression(operands[1].expression)));
             return;
         }
 
         if mnemonic == Mnemonic::Csrwi || mnemonic == Mnemonic::Csrsi || mnemonic == Mnemonic::Csrci {
             let csr_opcode = if mnemonic == Mnemonic::Csrwi { Opcode::CSRRWI } else if mnemonic == Mnemonic::Csrsi { Opcode::CSRRSI } else { Opcode::CSRRCI };
-            let csr = this.AssembleCSRExpression(operands[0]->expression);
-            this.WriteWord(this.section, this.CSRWord(csr_opcode, 0, csr, this.AssembleCSRImmediate(operands[1]->expression)));
+            let csr = this.AssembleCSRExpression(operands[0].expression);
+            this.WriteWord(this.section, this.CSRWord(csr_opcode, 0, csr, this.AssembleCSRImmediate(operands[1].expression)));
             return;
         }
 
         if mnemonic == Mnemonic::Rdcycle || mnemonic == Mnemonic::Rdtime || mnemonic == Mnemonic::Rdinstret {
             let csr = if mnemonic == Mnemonic::Rdcycle { CSR::CYCLE } else if mnemonic == Mnemonic::Rdtime { CSR::TIME } else { CSR::INSTRET };
-            this.WriteWord(this.section, this.CSRWord(Opcode::CSRRS, this.AssembleExpression(operands[0]->expression), csr as u32, 0));
+            this.WriteWord(this.section, this.CSRWord(Opcode::CSRRS, this.AssembleExpression(operands[0].expression), csr as u32, 0));
             return;
         }
 
         if mnemonic.IsAtomic() {
-            let destination = this.AssembleExpression(operands[0]->expression);
+            let destination = this.AssembleExpression(operands[0].expression);
             let address = if mnemonic == Mnemonic::LrW { operands[1] } else { operands[2] };
-            let source = if mnemonic == Mnemonic::LrW { 0 } else { this.AssembleExpression(operands[1]->expression) };
-            let base = this.AssembleExpression(address->expression);
+            let source = if mnemonic == Mnemonic::LrW { 0 } else { this.AssembleExpression(operands[1].expression) };
+            let base = this.AssembleExpression(address.expression);
 
-            if address->offset != null && this.AssembleExpression(address->offset) != 0 {
-                this.Error("Atomic instructions do not take an offset.", address->span);
+            if address.offset.IsSome() && this.AssembleExpression(address.offset.Unwrap()) != 0 {
+                this.Error("Atomic instructions do not take an offset.", address.span);
             }
 
             let (atomic_opcode, operation) = match mnemonic {
@@ -576,86 +581,86 @@ class Assembler {
         let mut word = (opcode as u32 << OPCODE_SHIFT);
 
         if opcode >= Opcode::LB && opcode <= Opcode::SW {
-            word |= (this.AssembleExpression(operands[0]->expression) << REG0_SHIFT);
+            word |= (this.AssembleExpression(operands[0].expression) << REG0_SHIFT);
 
             if opcode == Opcode::LUI || opcode == Opcode::AUIPC {
-                word |= (this.AssembleExpression(operands[1]->expression) & IMM21_MASK);
+                word |= (this.AssembleExpression(operands[1].expression) & IMM21_MASK);
             } else {
-                word |= (this.AssembleExpression(operands[1]->expression) << REG1_SHIFT);
-                word |= (this.AssembleExpression(operands[1]->offset) & IMM16_MASK);
+                word |= (this.AssembleExpression(operands[1].expression) << REG1_SHIFT);
+                word |= (this.AssembleExpression(operands[1].offset.Unwrap()) & IMM16_MASK);
             }
         } else if opcode == Opcode::B {
-            word |= (((this.AssembleExpression(operands[0]->expression) - offset) >> 2) & IMM26_MASK);
+            word |= (((this.AssembleExpression(operands[0].expression) - offset) >> 2) & IMM26_MASK);
 
-            if this.IsRelocatable(operands[0]->expression) {
-                this.relocations.PushBack(Relocation(this.section, offset, RelocationType::Branch26, this.RelocationSymbol(operands[0]->expression)));
+            if this.IsRelocatable(operands[0].expression) {
+                this.relocations.PushBack(Relocation(this.section, offset, RelocationType::Branch26, this.RelocationSymbol(operands[0].expression)));
             }
         } else if opcode == Opcode::BL {
-            word |= (this.AssembleExpression(operands[0]->expression) << REG0_SHIFT);
-            word |= (((this.AssembleExpression(operands[1]->expression) - offset) >> 2) & IMM21_MASK);
+            word |= (this.AssembleExpression(operands[0].expression) << REG0_SHIFT);
+            word |= (((this.AssembleExpression(operands[1].expression) - offset) >> 2) & IMM21_MASK);
 
-            if this.IsRelocatable(operands[1]->expression) {
-                this.relocations.PushBack(Relocation(this.section, offset, RelocationType::Branch21, this.RelocationSymbol(operands[1]->expression)));
+            if this.IsRelocatable(operands[1].expression) {
+                this.relocations.PushBack(Relocation(this.section, offset, RelocationType::Branch21, this.RelocationSymbol(operands[1].expression)));
             }
         } else if opcode == Opcode::BR {
-            word |= (this.AssembleExpression(operands[0]->expression) << REG0_SHIFT);
+            word |= (this.AssembleExpression(operands[0].expression) << REG0_SHIFT);
         } else if opcode == Opcode::BLR {
-            word |= (this.AssembleExpression(operands[0]->expression) << REG0_SHIFT);
-            word |= (this.AssembleExpression(operands[1]->expression) << REG1_SHIFT);
+            word |= (this.AssembleExpression(operands[0].expression) << REG0_SHIFT);
+            word |= (this.AssembleExpression(operands[1].expression) << REG1_SHIFT);
         } else if opcode >= Opcode::BEQ && opcode <= Opcode::BGEU {
-            word |= (this.AssembleExpression(operands[0]->expression) << REG0_SHIFT);
-            word |= (this.AssembleExpression(operands[1]->expression) << REG1_SHIFT);
-            word |= (((this.AssembleExpression(operands[2]->expression) - offset) >> 2) & IMM16_MASK);
+            word |= (this.AssembleExpression(operands[0].expression) << REG0_SHIFT);
+            word |= (this.AssembleExpression(operands[1].expression) << REG1_SHIFT);
+            word |= (((this.AssembleExpression(operands[2].expression) - offset) >> 2) & IMM16_MASK);
 
-            if this.IsRelocatable(operands[2]->expression) {
-                this.relocations.PushBack(Relocation(this.section, offset, RelocationType::Branch16, this.RelocationSymbol(operands[2]->expression)));
+            if this.IsRelocatable(operands[2].expression) {
+                this.relocations.PushBack(Relocation(this.section, offset, RelocationType::Branch16, this.RelocationSymbol(operands[2].expression)));
             }
         } else if opcode >= Opcode::SLT && opcode <= Opcode::SLTIU {
-            word |= (this.AssembleExpression(operands[0]->expression) << REG0_SHIFT);
-            word |= (this.AssembleExpression(operands[1]->expression) << REG1_SHIFT);
+            word |= (this.AssembleExpression(operands[0].expression) << REG0_SHIFT);
+            word |= (this.AssembleExpression(operands[1].expression) << REG1_SHIFT);
 
             if opcode == Opcode::SLT || opcode == Opcode::SLTU {
-                word |= (this.AssembleExpression(operands[2]->expression) << REG2_SHIFT);
+                word |= (this.AssembleExpression(operands[2].expression) << REG2_SHIFT);
             } else {
-                word |= (this.AssembleExpression(operands[2]->expression) & IMM16_MASK);
+                word |= (this.AssembleExpression(operands[2].expression) & IMM16_MASK);
             }
         } else if opcode >= Opcode::ADD && opcode <= Opcode::SRAI {
-            word |= (this.AssembleExpression(operands[0]->expression) << REG0_SHIFT);
-            word |= (this.AssembleExpression(operands[1]->expression) << REG1_SHIFT);
+            word |= (this.AssembleExpression(operands[0].expression) << REG0_SHIFT);
+            word |= (this.AssembleExpression(operands[1].expression) << REG1_SHIFT);
 
             if (Opcode::ADD as u32 % 2 == opcode as u32 % 2) || (opcode >= Opcode::MUL && opcode <= Opcode::REMU) {
-                word |= (this.AssembleExpression(operands[2]->expression) << REG2_SHIFT);
+                word |= (this.AssembleExpression(operands[2].expression) << REG2_SHIFT);
             } else {
-                word |= (this.AssembleExpression(operands[2]->expression) & IMM16_MASK);
+                word |= (this.AssembleExpression(operands[2].expression) & IMM16_MASK);
             }
         } else if opcode >= Opcode::CSRRW && opcode <= Opcode::CSRRCI {
-            let destination = this.AssembleExpression(operands[0]->expression);
-            let csr = this.AssembleCSRExpression(operands[1]->expression);
-            let source = if opcode >= Opcode::CSRRWI { this.AssembleCSRImmediate(operands[2]->expression) } else { this.AssembleExpression(operands[2]->expression) };
+            let destination = this.AssembleExpression(operands[0].expression);
+            let csr = this.AssembleCSRExpression(operands[1].expression);
+            let source = if opcode >= Opcode::CSRRWI { this.AssembleCSRImmediate(operands[2].expression) } else { this.AssembleExpression(operands[2].expression) };
             word = this.CSRWord(opcode, destination, csr, source);
         }
 
         this.WriteWord(this.section, word);
     }
 
-    pub fn Assemble(&mut this, module: *ASTModule) -> Object {
+    pub fn Assemble(&mut this, module: &ASTModule) -> Object {
         this.section = SectionType::Text;
         this.sections.Resize(SECTION_COUNT);
 
-        let mut section_sizes: Vector<u32>;
+        let mut section_sizes = Vector<u32>();
         section_sizes.Resize(SECTION_COUNT);
 
         for i in 0..section_sizes.Length() {
             section_sizes[i] = 0;
         }
 
-        for statement in module->statements {
-            match statement->kind {
+        for statement in module.statements {
+            match statement.kind {
                 ASTStatementKind::Label => {
-                    let &name = (statement as *ASTLabelStatement)->name;
+                    let &name = (statement as &ASTLabelStatement).name;
 
                     if this.symbol_index.Contains(name) {
-                        Logger::Log("Duplicate symbol: '" + name + "'.", statement->span, LogSeverity::Error);
+                        Logger::Log("Duplicate symbol: '" + name + "'.", statement.span, LogSeverity::Error);
                     } else {
                         let binding = if this.globals.Contains(name) { BindingType::Global } else { BindingType::Local };
                         this.symbol_index.Insert(name);
@@ -663,7 +668,7 @@ class Assembler {
                     }
                 },
                 ASTStatementKind::Directive => {
-                    this.MeasureDirective(statement as *ASTDirectiveStatement, section_sizes);
+                    this.MeasureDirective(statement as &ASTDirectiveStatement, &mut section_sizes);
                 },
                 ASTStatementKind::Instruction => {
                     let remainder = section_sizes[this.section as usize] % 4;
@@ -672,19 +677,19 @@ class Assembler {
                         section_sizes[this.section as usize] += (4 - remainder);
                     }
 
-                    section_sizes[this.section as usize] += this.MeasureInstruction(statement as *ASTInstructionStatement);
+                    section_sizes[this.section as usize] += this.MeasureInstruction(statement as &ASTInstructionStatement);
                 }
             }
         }
 
         this.section = SectionType::Text;
 
-        for statement in module->statements {
+        for statement in module.statements {
             let offset = this.GetSectionSize(this.section);
 
-            match statement->kind {
-                ASTStatementKind::Directive => this.EmitDirective(statement as *ASTDirectiveStatement, offset),
-                ASTStatementKind::Instruction => this.EmitInstruction(statement as *ASTInstructionStatement, offset),
+            match statement.kind {
+                ASTStatementKind::Directive => this.EmitDirective(statement as &ASTDirectiveStatement, offset),
+                ASTStatementKind::Instruction => this.EmitInstruction(statement as &ASTInstructionStatement, offset),
                 _ => {}
             }
         }
@@ -703,7 +708,7 @@ class Assembler {
         object.sections.Resize(this.sections.Length());
 
         for i in 0..this.sections.Length() {
-            let section = this.sections[i];
+            let section = this.sections[i].Copy();
 
             for j in 0..(section.Length() / 4) {
                 let mut word = section[j * 4] as u32;
@@ -715,8 +720,8 @@ class Assembler {
         }
 
         this.sections.Clear();
-        object.symbols.Swap(this.symbols);
-        object.relocations.Swap(this.relocations);
+        object.symbols.Swap(&mut this.symbols);
+        object.relocations.Swap(&mut this.relocations);
         this.symbol_index.Clear();
         this.globals.Clear();
         this.externs.Clear();

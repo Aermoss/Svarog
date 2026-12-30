@@ -14,7 +14,12 @@
  * limitations under the License.
  */
 
-#[include "std/io", "std/str", "std/vec", "src/Emulator/Emulator.zir", "src/Common/Logger.zir" : *]
+use std::file::FileExists;
+use std::io::WriteLine;
+use std::path::Path;
+use std::sys::HostUnsigned;
+use src::Common::Logger::{LogSeverity, Logger};
+use src::Emulator::Emulator::{DEFAULT_CORES, Emulator, MAX_CORES};
 
 fn PrintVersion(executable: String) {
     WriteLine("Unversioned build of " + executable + ".");
@@ -28,19 +33,31 @@ fn PrintUsage(executable: String) {
     WriteLine("USAGE: " + executable + " [options] <input>");
     WriteLine("OPTIONS:");
     WriteLine("  --cores=<count>          Number of cores to emulate (1 to 32, 2 if not given)");
+    WriteLine("  --display                Show the HDMI output in a window and send its keys to the UART");
+    WriteLine("  --fill=<word>            Fill the SDRAM with <word> at start, as it is after a warm restart of a board");
     WriteLine("  --flash=<file>[@<offset>] Load <file> into flash at <offset>, 0x100000 if not given");
+    WriteLine("  --font=<file>            Use <file> as the text mode font, font.hex if not given");
     WriteLine("  --follow=<trace>         Replay a hardware commit trace and stop at the first difference (1 core unless --cores is given)");
     WriteLine("  --profile=<file>         Count the executed instructions of each function and write them to <file>");
     WriteLine("  --quiet                  Do not report writes to the LEDs, WS2812 and baud rate");
+    WriteLine("  --uninitialized          Report each instruction that reads SDRAM nothing has written since start");
+    WriteLine("  --screen=<file>          Write the HDMI output to <file> as a PPM image when the emulator stops");
     WriteLine("  --sd=<file>              Use <file> as the image of the SD card");
+    WriteLine("  --shots=<prefix>         Write the HDMI output to <prefix>NN.ppm each time byte 0x1C arrives on piped input");
+    WriteLine("  --stop=<text>            Stop when the UART output ends with <text>");
     WriteLine("  --symbols=<objects>[@<address>] Name the functions of the comma separated <objects>, linked in order at <address>, 0xC0000000 if not given");
     WriteLine("  --version                Display emulator version");
     WriteLine("  -h, --help               Display this help message");
 }
 
-fn Main(args: &mut Vector<String>) -> i32 {
-    let (_, executable) = SplitPath(args[0]);
-    let mut logger = Logger(executable);
+fn ParseWord(text: &String) -> Option<u32> {
+    let value = if text.StartsWith("0x") { text.SubString(2).ToInteger(16)? } else { text.ToInteger(10)? };
+    Some(value as u32)
+}
+
+fn Main(args: Vector<String>) -> i32 {
+    let executable = Path(&args[0]).FileName();
+    let mut _logger = Logger(&executable);
 
     if args.Length() < 2 {
         PrintUsage(executable);
@@ -56,12 +73,19 @@ fn Main(args: &mut Vector<String>) -> i32 {
     let mut card = String();
     let mut profile = String();
     let mut follow = String();
+    let mut fill: u32 = 0;
+    let mut uninitialized = false;
+    let mut display = false;
+    let mut screen = String();
+    let mut stop = String();
+    let mut shots = String();
+    let mut font = "font.hex".ToString();
     let mut symbol_files = Vector<Vector<String>>();
     let mut symbol_bases = Vector<u32>();
     let mut i: usize = 1;
 
     while i < args.Length() {
-        let arg = args[i];
+        let arg = args[i].Copy();
 
         if arg == "--help" || arg == "-h" {
             PrintUsage(executable);
@@ -71,6 +95,16 @@ fn Main(args: &mut Vector<String>) -> i32 {
             return 0;
         } else if arg == "--quiet" {
             quiet = true;
+        } else if arg == "--display" {
+            display = true;
+        } else if arg.StartsWith("--screen=") {
+            screen = arg.SubString(9);
+        } else if arg.StartsWith("--stop=") {
+            stop = arg.SubString(7);
+        } else if arg.StartsWith("--shots=") {
+            shots = arg.SubString(8);
+        } else if arg.StartsWith("--font=") {
+            font = arg.SubString(7);
         } else if arg.StartsWith("--cores=") {
             let count = arg.SubString(8).ToUnsignedInteger();
 
@@ -84,10 +118,21 @@ fn Main(args: &mut Vector<String>) -> i32 {
         } else if arg.StartsWith("--follow=") {
             follow = arg.SubString(9);
 
-            if !FileExists(follow) {
+            if !FileExists(&follow) {
                 Logger::Log("Cannot find '" + follow + "'.", LogSeverity::Error);
                 return 1;
             }
+        } else if arg == "--uninitialized" {
+            uninitialized = true;
+        } else if arg.StartsWith("--fill=") {
+            let text = arg.SubString(7);
+
+            let Some(value) = ParseWord(&text) else {
+                Logger::Log("Invalid fill word '" + text + "'.", LogSeverity::Error);
+                return 1;
+            };
+
+            fill = value;
         } else if arg.StartsWith("--profile=") {
             profile = arg.SubString(10);
         } else if arg.StartsWith("--symbols=") {
@@ -95,15 +140,12 @@ fn Main(args: &mut Vector<String>) -> i32 {
             let mut base: u32 = 0xC0000000;
 
             if parts.Length() > 1 {
-                let text = parts[1];
-                let value = if text.StartsWith("0x") { String::ToInteger(text.SubString(2), 16) } else { String::ToInteger(text, 10) };
-
-                if value.IsNone() {
-                    Logger::Log("Invalid symbol address '" + text + "'.", LogSeverity::Error);
+                let Some(value) = ParseWord(&parts[1]) else {
+                    Logger::Log("Invalid symbol address '" + parts[1] + "'.", LogSeverity::Error);
                     return 1;
-                }
+                };
 
-                base = value.Unwrap() as u32;
+                base = value;
             }
 
             let files = parts[0].Split(',');
@@ -120,7 +162,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
         } else if arg.StartsWith("--sd=") {
             card = arg.SubString(5);
 
-            if !FileExists(card) {
+            if !FileExists(&card) {
                 Logger::Log("Cannot find '" + card + "'.", LogSeverity::Error);
                 return 1;
             }
@@ -129,23 +171,23 @@ fn Main(args: &mut Vector<String>) -> i32 {
             let mut offset: u32 = 0x100000;
 
             if parts.Length() > 1 {
-                let text = parts[1];
+                let text = parts[1].Copy();
 
                 if text.StartsWith("0x") {
-                    offset = String::ToInteger(text.SubString(2), 16).Unwrap() as u32;
+                    offset = text.SubString(2).ToInteger(16).Unwrap() as u32;
                 } else {
-                    offset = String::ToInteger(text, 10).Unwrap() as u32;
+                    offset = text.ToInteger(10).Unwrap() as u32;
                 }
             }
 
-            if !FileExists(parts[0]) {
+            if !FileExists(&parts[0]) {
                 Logger::Log("Cannot find '" + parts[0] + "'.", LogSeverity::Error);
                 return 1;
             }
 
-            flash_files.PushBack(parts[0]);
+            flash_files.PushBack(parts[0].Copy());
             flash_offsets.PushBack(offset);
-        } else if FileExists(arg) {
+        } else if FileExists(&arg) {
             input = arg;
         } else {
             Logger::Log("Cannot find '" + arg + "'.", LogSeverity::Error);
@@ -163,29 +205,34 @@ fn Main(args: &mut Vector<String>) -> i32 {
     }
 
     let mut emulator = Emulator(quiet, cores);
+    emulator.FillSDRAM(fill);
 
-    if !emulator.Load(input, 0) {
+    if uninitialized {
+        emulator.TrackUninitialized();
+    }
+
+    if !emulator.Load(&input, 0) {
         Logger::Log("Failed to load program '" + input + "'.", LogSeverity::Error);
         return 1;
     }
 
     for j in 0..flash_files.Length() {
-        if !emulator.Load(flash_files[j], 0x80000000 + flash_offsets[j]) {
+        if !emulator.Load(&flash_files[j], 0x80000000 + flash_offsets[j]) {
             Logger::Log("Failed to load flash image '" + flash_files[j] + "'.", LogSeverity::Error);
             return 1;
         }
     }
 
-    if !card.Empty() && !emulator.sd.Open(card) {
+    if !card.Empty() && !emulator.sd.Open(&card) {
         Logger::Log("Failed to open the SD card image '" + card + "'.", LogSeverity::Error);
         return 1;
     }
 
     if !profile.Empty() {
-        emulator.profiler.Start(profile);
+        emulator.profiler.Start(&profile);
 
         for j in 0..symbol_files.Length() {
-            if !emulator.profiler.AddSymbols(symbol_files[j], symbol_bases[j]) {
+            if !emulator.profiler.AddSymbols(&symbol_files[j], symbol_bases[j]) {
                 Logger::Log("Failed to read the symbols of '" + symbol_files[j][0] + "'.", LogSeverity::Error);
                 return 1;
             }
@@ -193,9 +240,22 @@ fn Main(args: &mut Vector<String>) -> i32 {
     }
 
     if !follow.Empty() {
-        return emulator.Follow(follow);
+        return emulator.Follow(&follow);
     }
 
+    if (display || !screen.Empty() || !shots.Empty()) && !emulator.LoadFont(&font) {
+        Logger::Log("Cannot read the font '" + font + "'.", LogSeverity::Error);
+        return 1;
+    }
+
+    if display && !emulator.display.Open("Svarog") {
+        Logger::Log(&emulator.display.error, LogSeverity::Error);
+        return 1;
+    }
+
+    emulator.screen_path = screen;
+    emulator.stop_text = stop;
+    emulator.shot_prefix = shots;
     emulator.Emulate();
     0
 }

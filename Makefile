@@ -20,7 +20,7 @@ bin/svarog-ld.exe: $(wildcard src/Linker/*.zir) $(wildcard src/Common/*.zir)
 	$(ZIRCONC) src/Linker/Main.zir -o $@ -I$(INCLUDE) -lDbgHelp -DLINKER
 
 bin/svarog-emu.exe: $(wildcard src/Emulator/*.zir) $(wildcard src/Common/*.zir)
-	$(ZIRCONC) src/Emulator/Main.zir -o $@ -I$(INCLUDE) -lDbgHelp -lucrt -DEMULATOR
+	$(ZIRCONC) src/Emulator/Main.zir -o $@ -I$(INCLUDE) -Llib -lSDL3 -lDbgHelp -lucrt -DEMULATOR -O2
 
 bin/svarog-nm.exe: $(wildcard src/Symbols/*.zir) $(wildcard src/Common/*.zir)
 	$(ZIRCONC) src/Symbols/Main.zir -o $@ -I$(INCLUDE) -lDbgHelp -DSYMBOLS
@@ -42,6 +42,27 @@ program.bin: bin/svarog-ld.exe start.o program.o end.o
 
 program.hex: bin/svarog-ld.exe start.o program.o end.o
 	$^ -o $@ --format=hex
+
+build/Graphics.s: rtl/sim/Graphics.zir
+	if not exist build mkdir build
+	$(ZIRCONC) $< -o $@ -S -target svarog -ffreestanding
+
+build/Graphics.bin: bin/svarog-ld.exe start.o build/Graphics.o end.o
+	$^ -o $@ --format=bin --origin=0x40000000
+
+build/Stores.s: rtl/sim/Stores.zir
+	if not exist build mkdir build
+	$(ZIRCONC) $< -o $@ -S -target svarog -ffreestanding
+
+build/Stores.bin: bin/svarog-ld.exe start.o build/Stores.o end.o
+	$^ -o $@ --format=bin --origin=0x40000000
+
+build/Blit.s: rtl/sim/Blit.zir
+	if not exist build mkdir build
+	$(ZIRCONC) $< -o $@ -S -target svarog -ffreestanding
+
+build/Blit.bin: bin/svarog-ld.exe start.o build/Blit.o end.o
+	$^ -o $@ --format=bin --origin=0x40000000
 
 boot%.hex: boot.hex
 	python -I -c "import sys; lane = int(sys.argv[1]); open(sys.argv[3], 'w', newline='').write(''.join(f'{int(word, 16) >> 8 * lane & 255:02x}\n' for word in open(sys.argv[2]).read().split()))" $* $< $@

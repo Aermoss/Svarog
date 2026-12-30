@@ -30,13 +30,24 @@ module StoreBuffer(
     head_data: out u32,
     head_dqm: out u4,
     lines: out u144,
-    valid: out u8
+    valid: out u8,
+    run: out reg u3 = 0
 ) {
     reg addresses: [u21; 8];
     reg data: [u32; 8];
     reg dqms: [u4; 8];
+    reg follows: [bool; 8];
     reg head: u3 = 0;
     reg tail: u3 = 0;
+    reg last_address: u21 = 0;
+
+    let follow1 = count > 1 && follows[head + 1];
+    let follow2 = follow1 && count > 2 && follows[head + 2];
+    let follow3 = follow2 && count > 3 && follows[head + 3];
+    let follow4 = follow3 && count > 4 && follows[head + 4];
+    let follow5 = follow4 && count > 5 && follows[head + 5];
+    let follow6 = follow5 && count > 6 && follows[head + 6];
+    let follow7 = follow6 && count > 7 && follows[head + 7];
 
     empty = count == 0;
     head_address = addresses[head];
@@ -58,12 +69,16 @@ module StoreBuffer(
             addresses[tail] <- push_address;
             data[tail] <- push_data;
             dqms[tail] <- push_dqm;
+            follows[tail] <- push_address == last_address + 1 && push_address[2:0] != 0;
         }
     }
 
     seq {
+        run <- if follow7 { 7 } else if follow6 { 6 } else if follow5 { 5 } else if follow4 { 4 } else if follow3 { 3 } else if follow2 { 2 } else if follow1 { 1 } else { 0 };
+
         if push {
             tail <- tail + 1;
+            last_address <- push_address;
         }
 
         if pop {

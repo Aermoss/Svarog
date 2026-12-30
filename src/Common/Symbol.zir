@@ -14,39 +14,39 @@
  * limitations under the License.
  */
 
-#[include "std/str", "src/Common/File.zir", "src/Common/Section.zir" : *]
+use src::Common::File::_File;
+use src::Common::Section::SectionType;
 
-enum BindingType: u32 {
+pub enum BindingType: u32 {
     Local, Global
 }
 
-class Symbol {
+pub class Symbol {
     pub name: String,
     pub section: SectionType,
     pub offset: u32,
     pub binding: BindingType;
 
-    Symbol(&mut this) {}
-
     Symbol(&mut this, name: &String, section: SectionType, offset: u32, binding: BindingType) {
-        (this.name, this.section, this.offset, this.binding) = (name, section, offset, binding);
+        (this.name, this.section, this.offset, this.binding) = (name.Copy(), section, offset, binding);
     }
 
-    pub fn Read(&mut this, file: &_File) {
+    pub fn Read(&mut this, file: &mut _File) {
         this.name = file.ReadString();
-        this.section = file.ReadWord() as SectionType;
+        unsafe { this.section = file.ReadWord() as SectionType; }
         this.offset = file.ReadWord();
-        this.binding = file.ReadWord() as BindingType;
+        unsafe { this.binding = file.ReadWord() as BindingType; }
     }
 
-    pub fn Read(file: &_File) -> Symbol {
-        let mut symbol = Symbol();
-        symbol.Read(file);
-        symbol
+    pub fn Read(file: &mut _File) -> Symbol {
+        let name = file.ReadString();
+        let section = unsafe { file.ReadWord() as SectionType };
+        let offset = file.ReadWord();
+        unsafe { Symbol(&name, section, offset, file.ReadWord() as BindingType) }
     }
 
-    pub fn Write(&this, file: &_File) {
-        file.WriteString(this.name);
+    pub fn Write(&this, file: &mut _File) {
+        file.WriteString(&this.name);
         file.WriteWord(this.section as u32);
         file.WriteWord(this.offset);
         file.WriteWord(this.binding as u32);

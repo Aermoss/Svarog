@@ -35,7 +35,19 @@ module System(
     video_address: out u12,
     video_data: out u16,
     video_cursor: out u16,
-    video_scroll: out u5,
+    video_scroll: out u6,
+    video_mode: out u2,
+    video_base: out u21,
+    video_frame: in u32,
+
+    blit_start: out bool,
+    blit_source: out u21,
+    blit_target: out u21,
+    blit_stride: out u10,
+    blit_width: out u9,
+    blit_height: out u10,
+    blit_busy: in bool,
+    sdram_drained: out bool,
 
     flash_request: out bool,
     flash_address: out u24,
@@ -48,9 +60,12 @@ module System(
     sdram_address: out u21,
     sdram_data: out u32,
     sdram_dqm: out u4,
+    sdram_next_data: out u32,
+    sdram_next_dqm: out u4,
     sdram_ready: in bool,
     sdram_valid: in bool,
-    sdram_read_data: in u32
+    sdram_read_data: in u32,
+    sdram_fetch: in bool
 ) {
     for i in 0..CORE_COUNT {
         if i > 0 {
@@ -116,6 +131,7 @@ module System(
             sdram_ready: if CORE_COUNT > 1 { bus.core_sdram_ready[i] } else { sdram_ready },
             sdram_valid: if CORE_COUNT > 1 { bus.core_sdram_valid[i] } else { sdram_valid },
             sdram_read_data,
+            sdram_fetch: if CORE_COUNT > 1 { bus.core_sdram_fetch[i] } else { sdram_fetch },
             flush_all: bus.flush_all,
             tx_done: bus.core_tx_done[i],
             tx_result: bus.tx_result,
@@ -142,8 +158,11 @@ module System(
             core_sdram_address: memory.sdram_address,
             core_sdram_data: memory.sdram_data,
             core_sdram_dqm: memory.sdram_dqm,
+            core_sdram_next_data: memory.sdram_next_data,
+            core_sdram_next_dqm: memory.sdram_next_dqm,
             sdram_ready,
             sdram_valid,
+            sdram_fetch,
             core_flash_request: memory.flash_request,
             core_flash_address: memory.flash_address,
             flash_ready,
@@ -168,12 +187,16 @@ module System(
         read_index: if CORE_COUNT > 1 { bus.io_index } else { memory[0].io_index },
         access: if CORE_COUNT > 1 { bus.io_access } else { memory[0].io_access },
         address: if CORE_COUNT > 1 { bus.io_address } else { memory[0].io_address },
+        page: if CORE_COUNT > 1 { bus.io_address[31:8] == 0xFF } else { memory[0].io_page },
+        text: if CORE_COUNT > 1 { bus.io_address[31:14] == 2 } else { memory[0].io_text },
         write_enable: if CORE_COUNT > 1 { bus.io_write_enable } else { memory[0].io_write_enable },
         write_data: if CORE_COUNT > 1 { bus.io_write_data } else { memory[0].io_write_data },
         instret: retired,
         uart_rx,
         sd_miso,
-        button
+        button,
+        video_frame,
+        blit_busy
     };
 
     uart_tx = io.uart_tx;
@@ -187,8 +210,17 @@ module System(
     video_data = io.video_data;
     video_cursor = io.video_cursor;
     video_scroll = io.video_scroll;
+    video_mode = io.video_mode;
+    video_base = io.video_base;
+    blit_start = io.blit_start;
+    blit_source = io.blit_source;
+    blit_target = io.blit_target;
+    blit_stride = io.blit_stride;
+    blit_width = io.blit_width;
+    blit_height = io.blit_height;
 
     if CORE_COUNT == 1 {
+        sdram_drained = memory[0].settled;
         flash_request = memory[0].flash_request;
         flash_address = memory[0].flash_address;
         sdram_start = memory[0].sdram_start;
@@ -197,7 +229,10 @@ module System(
         sdram_address = memory[0].sdram_address;
         sdram_data = memory[0].sdram_data;
         sdram_dqm = memory[0].sdram_dqm;
+        sdram_next_data = memory[0].sdram_next_data;
+        sdram_next_dqm = memory[0].sdram_next_dqm;
     } else {
+        sdram_drained = memory[0].settled && memory[CORE_COUNT - 1].settled;
         flash_request = bus.flash_request;
         flash_address = bus.flash_address;
         sdram_start = bus.sdram_start;
@@ -206,5 +241,7 @@ module System(
         sdram_address = bus.sdram_address;
         sdram_data = bus.sdram_data;
         sdram_dqm = bus.sdram_dqm;
+        sdram_next_data = bus.sdram_next_data;
+        sdram_next_dqm = bus.sdram_next_dqm;
     }
 }

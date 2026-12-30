@@ -14,7 +14,11 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/file", "src/Common/File.zir", "src/Common/Object.zir" : *]
+use std::file::{File, FileMode};
+use std::sys::HostUnsigned;
+use src::Common::File::_File;
+use src::Common::Object::{OBJECT_MAGIC, Object};
+use src::Common::Section::SectionType;
 
 const PROFILE_DUMP_INTERVAL: u64 = 16777216;
 const PROFILE_TOP_FUNCTIONS: usize = 50;
@@ -24,69 +28,49 @@ class ProfileSymbol {
     pub start: u32,
     pub end: u32;
 
-    ProfileSymbol(&mut this) {}
-
     ProfileSymbol(&mut this, name: &String, start: u32, end: u32) {
-        (this.name, this.start, this.end) = (name, start, end);
+        (this.name, this.start, this.end) = (name.Copy(), start, end);
     }
 }
 
 class ProfileGroup {
     pub space: u32 = 0,
     pub total: u64 = 0,
-    pub counts: Vector<u64>;
-
-    ProfileGroup(&mut this) {}
+    pub counts = Vector<u64>()
 }
 
-class Profiler {
-    pub enabled: bool = false,
-    path: String,
-    keys: *mut u64 = null,
-    counts: *mut u64 = null,
-    capacity: usize = 0,
+pub class Profiler {
+    pub enabled = false,
+    path = String(),
+    keys = Vector<u64>(),
+    counts = Vector<u64>(),
     used: usize = 0,
     total: u64 = 0,
     next_dump: u64 = PROFILE_DUMP_INTERVAL,
-    symbols: Vector<ProfileSymbol>,
-    batches: Vector<usize>;
-
-    Profiler(&mut this) {}
-
-    ~Profiler(&mut this) {
-        if this.keys != null { delete[] this.keys; }
-        if this.counts != null { delete[] this.counts; }
-    }
+    symbols = Vector<ProfileSymbol>(),
+    batches = Vector<usize>();
 
     pub fn Start(&mut this, path: &String) {
-        this.path = path;
+        this.path = path.Copy();
         this.enabled = true;
         this.Allocate(1048576);
     }
 
     fn Allocate(&mut this, capacity: usize) {
-        let (old_keys, old_counts, old_capacity) = (this.keys, this.counts, this.capacity);
-        this.keys = new u64[capacity];
-        this.counts = new u64[capacity];
-        this.capacity = capacity;
+        let (mut old_keys, mut old_counts) = (Vector<u64>(), Vector<u64>());
+        this.keys.Swap(&mut old_keys);
+        this.counts.Swap(&mut old_counts);
+        this.keys.Resize(capacity);
+        this.counts.Resize(capacity);
         this.used = 0;
 
-        for i in 0..capacity {
-            this.counts[i] = 0;
-        }
-
-        if old_keys != null {
-            for i in 0..old_capacity {
-                if old_counts[i] != 0 { this.Insert(old_keys[i], old_counts[i]); }
-            }
-
-            delete[] old_keys;
-            delete[] old_counts;
+        for i in 0..old_keys.Length() {
+            if old_counts[i] != 0 { this.Insert(old_keys[i], old_counts[i]); }
         }
     }
 
     fn Insert(&mut this, key: u64, count: u64) {
-        let mask = this.capacity - 1;
+        let mask = this.keys.Length() - 1;
         let mut slot = ((key * 0x9E3779B97F4A7C15) >> 40) as usize & mask;
 
         loop {
@@ -108,7 +92,7 @@ class Profiler {
 
     pub fn Record(&mut this, space: u32, pc: u32) {
         this.Insert(((space as u64) << 32) | pc as u64, 1);
-        if this.used * 2 > this.capacity { this.Allocate(this.capacity * 2); }
+        if this.used * 2 > this.keys.Length() { this.Allocate(this.keys.Length() * 2); }
         this.total += 1;
 
         if this.total >= this.next_dump {
@@ -124,12 +108,12 @@ class Profiler {
         for path in paths {
             let mut file = _File(path);
             if !file.Open(FileMode::Read) || file.ReadWord() != OBJECT_MAGIC { return false; }
-            let object = Object::Read(file);
+            let object = Object::Read(&mut file);
             let end = offset + (object.sections[SectionType::Text as usize].Length() * 4) as u32;
 
             for symbol in object.symbols {
                 if symbol.section != SectionType::Text || symbol.name.StartsWith(".") || symbol.name.StartsWith("__LBB") { continue; }
-                this.symbols.PushBack(ProfileSymbol(symbol.name, offset + symbol.offset, end));
+                this.symbols.PushBack(ProfileSymbol(&symbol.name, offset + symbol.offset, end));
             }
 
             offset = end;
@@ -139,8 +123,8 @@ class Profiler {
             let mut j = i;
 
             while j > first && this.symbols[j - 1].start > this.symbols[j].start {
-                let symbol = this.symbols[j];
-                this.symbols[j] = this.symbols[j - 1];
+                let symbol = this.symbols[j].Copy();
+                this.symbols[j] = this.symbols[j - 1].Copy();
                 this.symbols[j - 1] = symbol;
                 j -= 1;
             }
@@ -191,7 +175,7 @@ class Profiler {
     }
 
     fn Pad(text: &String, width: usize) -> String {
-        let mut result = String(text);
+        let mut result = text.Copy();
 
         while result.Length() < width {
             result = " " + result;
@@ -204,7 +188,7 @@ class Profiler {
         let unknown = this.symbols.Length();
         let mut groups = Vector<ProfileGroup>();
 
-        for slot in 0..this.capacity {
+        for slot in 0..this.keys.Length() {
             let count = this.counts[slot];
             if count == 0 { continue; }
             let key = this.keys[slot];
@@ -231,8 +215,8 @@ class Profiler {
             let mut j = i;
 
             while j > 0 && groups[j - 1].total < groups[j].total {
-                let group = groups[j];
-                groups[j] = groups[j - 1];
+                let group = groups[j].Copy();
+                groups[j] = groups[j - 1].Copy();
                 groups[j - 1] = group;
                 j -= 1;
             }
@@ -260,11 +244,11 @@ class Profiler {
             }
 
             for index in top {
-                let name = if index == unknown { "(unknown)".ToString() } else { String(this.symbols[index].name) };
+                let name = if index == unknown { "(unknown)".ToString() } else { this.symbols[index].name.Copy() };
                 text += Profiler::Pad(String::FromInteger(group.counts[index]), 14) + Profiler::Pad(Profiler::Percent(group.counts[index], group.total), 8) + "  " + name + "\n";
             }
         }
 
-        File::WriteText(this.path, text);
+        File::WriteText(&this.path, &text);
     }
 }

@@ -14,34 +14,57 @@
  * limitations under the License.
  */
 
-#[include "std/io", "std/str", "std/vec", "std/file", "std/thrd", "std/time",
-    "src/Common/File.zir", "src/Common/Endian.zir", "src/Common/Instruction.zir", "src/Emulator/SD.zir", "src/Emulator/Profiler.zir" : *]
+use std::file::{File, FileMode};
+use std::io::{WriteBytes, WriteLine};
+use std::path::Path;
+use std::proc::Exit;
+use std::thrd::{ConditionVariable, Mutex, Thread, ThreadFunction};
+use std::time::Instant;
+use src::Common::Endian::ByteSwap32;
+use src::Common::File::_File;
+use src::Common::Instruction::*;
+use src::Emulator::Display::{Display, SCREEN_HEIGHT, SCREEN_WIDTH};
+use src::Emulator::Profiler::Profiler;
+use src::Emulator::SD::SDCard;
 
 class ConsoleInputRecord {
     pub event_type: u16 = 0,
     pub padding: u16 = 0,
-    pub key_down: i32 = 0,
+    pub key_down = 0,
     pub repeat_count: u16 = 0,
     pub virtual_key: u16 = 0,
     pub scan_code: u16 = 0,
     pub character: u16 = 0,
-    pub control_state: u32 = 0;
-
-    ConsoleInputRecord(&mut this) {}
+    pub control_state: u32 = 0
 }
 
+const FILE_SHARE_READ: u32 = 0x00000001;
+const FILE_SHARE_WRITE: u32 = 0x00000002;
+const GENERIC_READ: u32 = 0x80000000;
+const GENERIC_WRITE: u32 = 0x40000000;
+const INFINITE: u32 = 0xFFFFFFFF;
+const OPEN_EXISTING: u32 = 0x00000003;
+const STD_INPUT_HANDLE: u32 = 0xFFFFFFF6;
+
 extern "C" {
+    fn CreateFileA(lpFileName: *i8, dwDesiredAccess: u32, dwShareMode: u32, lpSecurityAttributes: *mut void, dwCreationDisposition: u32, dwFlagsAndAttributes: u32, hTemplateFile: *mut void) -> *mut void;
+    safe fn GetStdHandle(nStdHandle: u32) -> *mut void;
+    fn ReadFile(hFile: *mut void, lpBuffer: *mut u8, nNumberOfBytesToRead: u32, lpNumberOfBytesRead: *mut u32, lpOverlapped: *mut void) -> i32;
     fn SetConsoleOutputCP(page: u32) -> i32;
     fn GetConsoleMode(hConsoleHandle: *mut void, lpMode: *mut u32) -> i32;
     fn SetConsoleMode(hConsoleHandle: *mut void, dwMode: u32) -> i32;
     fn ReadConsoleInputW(hConsoleInput: *mut void, lpBuffer: *mut ConsoleInputRecord, nLength: u32, lpNumberOfEventsRead: *mut u32) -> i32;
+    fn GetFileType(hFile: *mut void) -> u32;
 }
+
+const FILE_TYPE_DISK: u32 = 1;
+const FILE_TYPE_PIPE: u32 = 3;
 
 const UTF8_CODE_PAGE: u32 = 65001;
 const KEY_EVENT: u16 = 1;
 const ENABLE_PROCESSED_INPUT: u32 = 1;
 
-fn KeySequence(virtual_key: u32) -> *i8 {
+fn KeySequence(virtual_key: u32) -> &str {
     match virtual_key {
         0x26 => "\x1B[A",
         0x28 => "\x1B[B",
@@ -50,18 +73,40 @@ fn KeySequence(virtual_key: u32) -> *i8 {
         0x24 => "\x1B[H",
         0x23 => "\x1B[F",
         0x2E => "\x1B[3~",
-        _ => null
+        _ => ""
     }
 }
 
 const CLK_FREQ: u32 = 81000000;
 const CYCLES_PER_MS: u32 = CLK_FREQ / 1000;
+const CYCLES_PER_FRAME: u32 = 1350000;
+const TEXT_CELLS: usize = 3700;
+const TEXT_COLUMNS: u32 = 100;
+const TEXT_ROWS: u32 = 37;
+const FONT_BYTES: usize = 4096;
+const REFRESH_TICKS: u32 = 16384;
+const REFRESH_SECONDS: f64 = 0.016;
+const IDLE_SLICE_MS: u32 = 10;
+const SHOT_KEY: u8 = 0x1C;
+const OUTPUT_TAIL: usize = 256;
+
+static text_palette: [u32; 16] = [
+    0x000000, 0x0000AA, 0x00AA00, 0x00AAAA, 0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
+    0x555555, 0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF
+];
+
+fn ExpandColor(pixel: u32) -> u32 {
+    let red = (pixel >> 11) & 31;
+    let green = (pixel >> 5) & 63;
+    let blue = pixel & 31;
+    (((red << 3) | (red >> 2)) << 16) | (((green << 2) | (green >> 4)) << 8) | ((blue << 3) | (blue >> 2))
+}
 
 const SDRAM_START: u32 = 0x40000000;
 const SDRAM_MASK: u32 = 0x007FFFFF;
 const TLB_ENTRIES: u32 = 64;
-const MAX_CORES: u32 = 32;
-const DEFAULT_CORES: u32 = 2;
+pub const MAX_CORES: u32 = 32;
+pub const DEFAULT_CORES: u32 = 2;
 const SPINLOCKS: u32 = 8;
 
 const DEVICE_IPI_SEND: u32 = 0xFFA8;
@@ -80,43 +125,33 @@ enum Access: u32 {
 class Core {
     pub id: u32,
     pub running: bool,
-    pub waiting: bool,
-    pub pc: u32,
-    pub halted: bool,
-    pub user_mode: bool,
-    pub previous_user: bool,
-    pub registers: *mut u32,
-    pub instruction_counter: u32,
-    pub interrupt_enable: bool,
-    pub previous_interrupt_enable: bool,
-    pub interrupt_mask: u32,
-    pub trap_pc: u32,
-    pub trap_cause: u32,
-    pub trap_vector: u32,
-    pub trap_scratch: u32,
-    pub trap_address: u32,
-    pub page_table_base: u32,
-    pub address_space: u32,
-    pub tlb_keys: *mut u32,
-    pub tlb_entries: *mut u32,
-    pub timer_compare: u32,
-    pub ipi_pending: bool,
-    pub reservation_valid: bool,
-    pub reservation_address: u32;
+    pub waiting = false,
+    pub pc: u32 = undefined,
+    pub halted = false,
+    pub user_mode = false,
+    pub previous_user = false,
+    pub registers = [0u32; 32],
+    pub instruction_counter: u32 = undefined,
+    pub interrupt_enable = false,
+    pub previous_interrupt_enable = false,
+    pub interrupt_mask: u32 = undefined,
+    pub trap_pc: u32 = undefined,
+    pub trap_cause: u32 = undefined,
+    pub trap_vector: u32 = undefined,
+    pub trap_scratch: u32 = undefined,
+    pub trap_address: u32 = undefined,
+    pub page_table_base: u32 = undefined,
+    pub address_space: u32 = undefined,
+    pub tlb_keys = [0u32; TLB_ENTRIES as usize],
+    pub tlb_entries = [0u32; TLB_ENTRIES as usize],
+    pub timer_compare: u32 = undefined,
+    pub ipi_pending = false,
+    pub reservation_valid = false,
+    pub reservation_address: u32 = undefined;
 
     Core(&mut this, id: u32) {
-        this.id = id;
-        this.registers = new u32[32];
-        this.tlb_keys = new u32[TLB_ENTRIES as usize];
-        this.tlb_entries = new u32[TLB_ENTRIES as usize];
+        (this.id, this.running) = (id, id == 0);
         this.Reset(0);
-        this.running = id == 0;
-    }
-
-    ~Core(&mut this) {
-        delete[] this.tlb_entries;
-        delete[] this.tlb_keys;
-        delete[] this.registers;
     }
 
     pub fn Reset(&mut this, entry: u32) {
@@ -138,80 +173,295 @@ class Core {
     }
 }
 
-class Emulator {
+class Memory {
+    pub bram = [0u8; 0x4000],
+    pub sdram = [0u8; 0x800000],
+    pub flash = [0xFFu8; 0x800000]
+}
+
+pub class Emulator {
     pub quiet: bool,
     pub core_count: u32,
-    core: *mut Core,
-    cores: [*mut Core; 32],
-    spinlocks: [bool; 8],
-    bram: *mut u8,
-    sdram: *mut u8,
-    flash: *mut u8,
-    cycle_counter: u64,
-    uart_rx: u8,
-    uart_rx_ready: bool,
-    uart_mutex: Mutex,
-    uart_changed: ConditionVariable,
-    output_pending: String,
-    output_needed: u32,
-    pub profiler: Profiler,
-    following: bool = false,
+    core: &mut Core,
+    cores = Vector<Unique<Core>>(),
+    spinlocks = [false; 8],
+    memory: Unique<Memory>,
+    cycle_counter: u64 = undefined,
+    uart_rx: u8 = 0,
+    uart_rx_ready = false,
+    uart_mutex = Mutex(),
+    uart_changed = ConditionVariable(),
+    output_pending = Vector<u8>(),
+    output_needed: u32 = 0,
+    pub profiler = Profiler(),
+    video_mode: u32 = 2,
+    video_base: u32 = 0,
+    video_cursor: u32 = 0,
+    video_scroll: u32 = 0,
+    blit_source: u32 = 0,
+    blit_target: u32 = 0,
+    blit_stride: u32 = 0,
+    text: [u16; 3700] = undefined,
+    font: [u8; 4096] = undefined,
+    pub display = Display(),
+    pub screen_path = String(),
+    pub stop_text = String(),
+    pub shot_prefix = String(),
+    shot_requested = false,
+    shot_count: u32 = 0,
+    output_tail = Vector<u8>(),
+    refresh_count: u32 = 0,
+    refresh_clock: Instant,
+    last_refresh = 0.0,
+    tracking = false,
+    written_bits = Vector<u8>(),
+    uninitialized_pcs = Vector<u32>(),
+    following = false,
     injected: u32 = 0,
-    trapped: bool = false,
-    written: bool = false,
+    trapped = false,
+    written = false,
     written_index: u32 = 0,
     written_value: u32 = 0,
     store_address: u32 = 0,
     store_data: u32 = 0,
     store_mask: u32 = 0,
     last_virtual: u32 = 0,
-    ahead: [bool; 32],
-    ahead_pc: [u32; 32],
-    ahead_written: [bool; 32],
-    ahead_index: [u32; 32],
-    ahead_value: [u32; 32],
-    ahead_store_address: [u32; 32],
-    ahead_store_data: [u32; 32],
-    ahead_store_mask: [u32; 32],
-    ahead_virtual: [u32; 32],
-    pub sd: SDCard;
+    ahead = [false; 32],
+    ahead_pc: [u32; 32] = undefined,
+    ahead_written = [false; 32],
+    ahead_index: [u32; 32] = undefined,
+    ahead_value: [u32; 32] = undefined,
+    ahead_store_address: [u32; 32] = undefined,
+    ahead_store_data: [u32; 32] = undefined,
+    ahead_store_mask: [u32; 32] = undefined,
+    ahead_virtual: [u32; 32] = undefined,
+    pub sd = SDCard();
 
     Emulator(&mut this, quiet: bool, cores: u32) {
         this.quiet = quiet;
         this.core_count = cores;
 
         for i in 0..cores {
-            this.cores[i as usize] = new Core(i);
+            this.cores.PushBack(Unique<Core>(i));
         }
 
-        this.core = this.cores[0];
-        this.bram = new u8[16 * 1024];
-        this.sdram = new u8[8 * 1024 * 1024];
-        this.flash = new u8[8 * 1024 * 1024];
+        this.core = &mut *this.cores[0];
+        this.memory = Unique<Memory>();
 
-        for i in 0..(8 * 1024 * 1024) {
-            this.flash[i as usize] = 0xFF;
+        for i in 0..TEXT_CELLS {
+            this.text[i] = 0;
         }
 
+        for i in 0..FONT_BYTES {
+            this.font[i] = 0;
+        }
+
+        this.refresh_clock = Instant::Now();
         this.Reset();
     }
 
-    ~Emulator(&mut this) {
-        delete[] this.flash;
-        delete[] this.sdram;
-        delete[] this.bram;
+    pub fn LoadFont(&mut this, path: &String) -> bool {
+        let content = File::ReadText(path);
 
-        for i in 0..this.core_count {
-            delete this.cores[i as usize];
+        if !content.IsOk() {
+            return false;
+        }
+
+        let mut index: usize = 0;
+
+        for line in content.Unwrap().Split('\n') {
+            if line.Strip().Empty() || index == FONT_BYTES { continue; }
+            this.font[index] = line.Strip().ToInteger(16).Unwrap() as u8;
+            index += 1;
+        }
+
+        index == FONT_BYTES
+    }
+
+    fn TextStore(&mut this, address: u32, data: u32) {
+        if (address & 0xFFFFC000) != 0x8000 {
+            return;
+        }
+
+        let index = ((address >> 2) & 0xFFF) as usize;
+
+        if index < TEXT_CELLS {
+            this.text[index] = (data & 0xFFFF) as u16;
+        }
+    }
+
+    pub fn ComposeFrame(&this, pixels: &mut Vector<u32>) {
+        let frame = this.cycle_counter / CYCLES_PER_FRAME as u64;
+        let blink = (frame & 32) != 0;
+        let graphics_on = (this.video_mode & 1) != 0;
+        let text_on = (this.video_mode & 2) != 0;
+        let base = this.video_base & 0x7FFFE0;
+        let cursor_on = (this.video_cursor & 0x8000) != 0 && blink;
+        let cursor_column = this.video_cursor & 0x7F;
+        let cursor_row = (this.video_cursor >> 8) & 0x3F;
+
+        for y in 0..SCREEN_HEIGHT {
+            let row = y >> 4;
+            let line = y & 15;
+            let mut shown_row = row + this.video_scroll;
+
+            if shown_row >= TEXT_ROWS {
+                shown_row -= TEXT_ROWS;
+            }
+
+            let line_address = base + y * SCREEN_WIDTH * 2;
+
+            for x in 0..SCREEN_WIDTH {
+                let column = x >> 3;
+                let index = (shown_row * TEXT_COLUMNS + column) as usize;
+                let cell = if row < TEXT_ROWS && index < TEXT_CELLS { this.text[index] as u32 } else { 0 };
+                let glyph = this.font[(((cell & 0xFF) << 4) | line) as usize] as u32;
+                let cursor = cursor_on && column == cursor_column && row == cursor_row && line >= 14;
+                let foreground = ((glyph >> (7 - (x & 7))) & 1) != 0 || cursor;
+                let color = if foreground { (cell >> 8) & 15 } else { (cell >> 12) & 15 };
+                let mut value: u32 = 0;
+
+                if text_on && (!graphics_on || foreground) {
+                    value = text_palette[color as usize];
+                } else if graphics_on {
+                    let offset = ((line_address + x * 2) & 0x7FFFFE) as usize;
+                    value = ExpandColor(this.memory.sdram[offset] as u32 | ((this.memory.sdram[offset + 1] as u32) << 8));
+                }
+
+                pixels[(y * SCREEN_WIDTH + x) as usize] = value;
+            }
+        }
+    }
+
+    pub fn WriteScreen(&this, path: &String) -> bool {
+        let mut pixels = Vector<u32>();
+        pixels.Resize((SCREEN_WIDTH * SCREEN_HEIGHT) as usize);
+        this.ComposeFrame(&mut pixels);
+        let mut bytes = Vector<u8>();
+
+        for byte in ("P6\n" + String::FromInteger(SCREEN_WIDTH as u64) + " " + String::FromInteger(SCREEN_HEIGHT as u64) + "\n255\n").AsBytes() {
+            bytes.PushBack(byte);
+        }
+
+        for i in 0..pixels.Length() {
+            bytes.PushBack(((pixels[i] >> 16) & 0xFF) as u8);
+            bytes.PushBack(((pixels[i] >> 8) & 0xFF) as u8);
+            bytes.PushBack((pixels[i] & 0xFF) as u8);
+        }
+
+        let mut file = _File(path);
+
+        if !file.Open(FileMode::Write) {
+            return false;
+        }
+
+        file.WriteBytes(bytes.AsSlice())
+    }
+
+    fn FeedKeys(&mut this) {
+        if !this.display.HasKey() {
+            return;
+        }
+
+        this.uart_mutex.Lock();
+
+        if !this.uart_rx_ready {
+            this.uart_rx = this.display.NextKey();
+            this.uart_rx_ready = true;
+            this.uart_changed.Signal();
+        }
+
+        this.uart_mutex.Unlock();
+    }
+
+    fn TakeShot(&mut this) {
+        let number = if this.shot_count < 10 { "0" + String::FromInteger(this.shot_count as u64) } else { String::FromInteger(this.shot_count as u64) };
+        let path = this.shot_prefix + number + ".ppm";
+
+        if !this.WriteScreen(&path) {
+            WriteLine("[Cannot write the screen to '" + path + "']");
+        }
+
+        this.shot_count += 1;
+        this.shot_requested = false;
+        this.uart_changed.Broadcast();
+    }
+
+    fn CheckShot(&mut this) {
+        if !unsafe { volatile_read(&this.shot_requested as *bool) } {
+            return;
+        }
+
+        this.uart_mutex.Lock();
+
+        if this.shot_requested {
+            this.TakeShot();
+        }
+
+        this.uart_mutex.Unlock();
+    }
+
+    fn RequestShot(&mut this) {
+        this.uart_mutex.Lock();
+        this.shot_requested = true;
+        this.uart_changed.Broadcast();
+
+        while this.shot_requested {
+            this.uart_changed.Wait(&mut this.uart_mutex);
+        }
+
+        this.uart_mutex.Unlock();
+    }
+
+    fn PollHeadless(&mut this) {
+        this.refresh_count += 1;
+
+        if this.refresh_count < REFRESH_TICKS {
+            return;
+        }
+
+        this.refresh_count = 0;
+        this.FeedKeys();
+        this.CheckShot();
+    }
+
+    fn RefreshDisplay(&mut this) {
+        this.last_refresh = this.refresh_clock.Elapsed();
+
+        if !this.display.Poll() {
+            Exit(0);
+        }
+
+        this.FeedKeys();
+        this.ComposeFrame(&mut this.display.pixels);
+        this.display.Present();
+    }
+
+    fn PollDisplay(&mut this) {
+        this.refresh_count += 1;
+
+        if this.refresh_count < REFRESH_TICKS {
+            return;
+        }
+
+        this.refresh_count = 0;
+        this.CheckShot();
+
+        if this.display.HasKey() {
+            this.FeedKeys();
+        }
+
+        if this.refresh_clock.Elapsed() - this.last_refresh >= REFRESH_SECONDS {
+            this.RefreshDisplay();
         }
     }
 
     pub fn Load(&mut this, path: &String, address: u32) -> bool {
-        let (_, extension) = SplitExtension(path);
+        let extension = Path(path).Extension();
 
-        if extension == ".hex" {
+        if extension == "hex" {
             this.LoadHexadecimal(path, address)
-        } else if extension == ".bin" {
+        } else if extension == "bin" {
             this.LoadBinary(path, address)
         } else {
             false
@@ -239,9 +489,9 @@ class Emulator {
         let mut offset: u32 = 0;
 
         loop {
-            let mut word: u32 = 0;
-            if !file.ReadWords(&mut word, 1) { break; }
-            this.LoadWord(address + offset, ByteSwap32(word));
+            let mut words = [0u32; 1];
+            if !file.ReadWords(&mut words) { break; }
+            this.LoadWord(address + offset, ByteSwap32(words[0]));
             offset += 4;
         }
 
@@ -250,10 +500,10 @@ class Emulator {
 
     fn LoadWord(&mut this, address: u32, value: u32) {
         if (address & 0xC0000000) == 0x80000000 {
-            this.flash[(address & 0x7FFFFF) as usize] = (value & 0xFF) as u8;
-            this.flash[((address + 1) & 0x7FFFFF) as usize] = ((value >> 8) & 0xFF) as u8;
-            this.flash[((address + 2) & 0x7FFFFF) as usize] = ((value >> 16) & 0xFF) as u8;
-            this.flash[((address + 3) & 0x7FFFFF) as usize] = ((value >> 24) & 0xFF) as u8;
+            this.memory.flash[(address & 0x7FFFFF) as usize] = (value & 0xFF) as u8;
+            this.memory.flash[((address + 1) & 0x7FFFFF) as usize] = ((value >> 8) & 0xFF) as u8;
+            this.memory.flash[((address + 2) & 0x7FFFFF) as usize] = ((value >> 16) & 0xFF) as u8;
+            this.memory.flash[((address + 3) & 0x7FFFFF) as usize] = ((value >> 24) & 0xFF) as u8;
         } else {
             this.WriteWord(address, value);
         }
@@ -264,24 +514,24 @@ class Emulator {
         this.sd.Reset();
 
         for i in 0..this.core_count {
-            this.cores[i as usize]->Reset(0);
-            this.cores[i as usize]->running = i == 0;
+            (*this.cores[i as usize]).Reset(0);
+            this.cores[i as usize].running = i == 0;
         }
 
         for i in 0..SPINLOCKS {
             this.spinlocks[i as usize] = false;
         }
 
-        this.core = this.cores[0];
+        this.core = &mut *this.cores[0];
     }
 
     fn GetRegister(&this, index: u32) -> u32 {
-        this.core->registers[index as usize]
+        this.core.registers[index as usize]
     }
 
     fn SetRegister(&mut this, index: u32, value: u32) {
         if index != 0 {
-            this.core->registers[index as usize] = value;
+            this.core.registers[index as usize] = value;
             (this.written, this.written_index, this.written_value) = (true, index, value);
         }
     }
@@ -294,7 +544,9 @@ class Emulator {
 
     fn IsDevice(&this, address: u32) -> bool {
         address == 0xFFFF || address == 0xFFFC || address == 0xFFF4 || address == 0xFFEC || address == 0xFFE8 || address == 0xFFE4 || address == 0xFFDC ||
-            address == 0xFFB8 || address == 0xFFB4 || address == 0xFFB0 || address == DEVICE_IPI_SEND || address == DEVICE_CORE_START || this.IsSpinlock(address)
+            address == 0xFFC8 || address == 0xFFC4 || address == 0xFFC0 ||
+            address == 0xFFB8 || address == 0xFFB4 || address == 0xFFB0 || address == DEVICE_IPI_SEND || address == DEVICE_CORE_START ||
+            address == 0xFF7C || address == 0xFF78 || address == 0xFF74 || address == 0xFF70 || this.IsSpinlock(address)
     }
 
     fn IsSpinlock(&this, address: u32) -> bool {
@@ -302,54 +554,51 @@ class Emulator {
     }
 
     fn IsUARTReady(&mut this) -> bool {
-        this.uart_mutex.Lock();
-        let ready = this.uart_rx_ready;
-        this.uart_mutex.Unlock();
-        ready
+        unsafe { volatile_read(&this.uart_rx_ready as *bool) }
     }
 
     fn GetPendingInterrupts(&mut this, mask: u32) -> u32 {
-        let uart: u32 = if (mask & INTERRUPT_UART) != 0 && this.core->id == 0 && this.IsUARTReady() { INTERRUPT_UART } else { 0 };
-        let timer: u32 = if (mask & INTERRUPT_TIMER) != 0 && ((this.cycle_counter as u32 - this.core->timer_compare) as i32) >= 0 { INTERRUPT_TIMER } else { 0 };
-        let software: u32 = if (mask & INTERRUPT_SOFTWARE) != 0 && this.core->ipi_pending { INTERRUPT_SOFTWARE } else { 0 };
+        let uart: u32 = if (mask & INTERRUPT_UART) != 0 && this.core.id == 0 && this.IsUARTReady() { INTERRUPT_UART } else { 0 };
+        let timer: u32 = if (mask & INTERRUPT_TIMER) != 0 && ((this.cycle_counter as u32 - this.core.timer_compare) as i32) >= 0 { INTERRUPT_TIMER } else { 0 };
+        let software: u32 = if (mask & INTERRUPT_SOFTWARE) != 0 && this.core.ipi_pending { INTERRUPT_SOFTWARE } else { 0 };
         uart | timer | software
     }
 
     fn ReadCSR(&mut this, index: u32) -> u32 {
         if index == CSR::STATUS as u32 {
             let mut status: u32 = 0;
-            if this.core->interrupt_enable { status |= STATUS_IE; }
-            if this.core->previous_interrupt_enable { status |= STATUS_PIE; }
-            if this.core->previous_user { status |= STATUS_PU; }
+            if this.core.interrupt_enable { status |= STATUS_IE; }
+            if this.core.previous_interrupt_enable { status |= STATUS_PIE; }
+            if this.core.previous_user { status |= STATUS_PU; }
             status
         } else if index == CSR::IENABLE as u32 {
-            this.core->interrupt_mask
+            this.core.interrupt_mask
         } else if index == CSR::IPENDING as u32 {
             this.GetPendingInterrupts(INTERRUPT_TIMER | INTERRUPT_UART | INTERRUPT_SOFTWARE)
         } else if index == CSR::EPC as u32 {
-            this.core->trap_pc
+            this.core.trap_pc
         } else if index == CSR::CAUSE as u32 {
-            this.core->trap_cause
+            this.core.trap_cause
         } else if index == CSR::VECTOR as u32 {
-            this.core->trap_vector
+            this.core.trap_vector
         } else if index == CSR::SCRATCH as u32 {
-            this.core->trap_scratch
+            this.core.trap_scratch
         } else if index == CSR::BADADDR as u32 {
-            this.core->trap_address
+            this.core.trap_address
         } else if index == CSR::PTBASE as u32 {
-            this.core->page_table_base
+            this.core.page_table_base
         } else if index == CSR::ASID as u32 {
-            this.core->address_space
+            this.core.address_space
         } else if this.following && (index == CSR::CYCLE as u32 || index == CSR::TIME as u32 || index == CSR::IPENDING as u32) {
             this.injected
         } else if index == CSR::CYCLE as u32 {
             this.cycle_counter as u32
         } else if index == CSR::INSTRET as u32 {
-            this.core->instruction_counter
+            this.core.instruction_counter
         } else if index == CSR::TIME as u32 {
             (this.cycle_counter / CYCLES_PER_MS as u64) as u32
         } else if index == CSR::COREID as u32 {
-            this.core->id
+            this.core.id
         } else {
             0
         }
@@ -357,25 +606,25 @@ class Emulator {
 
     fn WriteCSR(&mut this, index: u32, value: u32) {
         if index == CSR::STATUS as u32 {
-            this.core->interrupt_enable = (value & STATUS_IE) != 0;
-            this.core->previous_interrupt_enable = (value & STATUS_PIE) != 0;
-            this.core->previous_user = (value & STATUS_PU) != 0;
+            this.core.interrupt_enable = (value & STATUS_IE) != 0;
+            this.core.previous_interrupt_enable = (value & STATUS_PIE) != 0;
+            this.core.previous_user = (value & STATUS_PU) != 0;
         } else if index == CSR::IENABLE as u32 {
-            this.core->interrupt_mask = value;
+            this.core.interrupt_mask = value;
         } else if index == CSR::EPC as u32 {
-            this.core->trap_pc = value;
+            this.core.trap_pc = value;
         } else if index == CSR::CAUSE as u32 {
-            this.core->trap_cause = value;
+            this.core.trap_cause = value;
         } else if index == CSR::VECTOR as u32 {
-            this.core->trap_vector = value;
+            this.core.trap_vector = value;
         } else if index == CSR::SCRATCH as u32 {
-            this.core->trap_scratch = value;
+            this.core.trap_scratch = value;
         } else if index == CSR::BADADDR as u32 {
-            this.core->trap_address = value;
+            this.core.trap_address = value;
         } else if index == CSR::PTBASE as u32 {
-            this.core->page_table_base = value;
+            this.core.page_table_base = value;
         } else if index == CSR::ASID as u32 {
-            this.core->address_space = value;
+            this.core.address_space = value;
         } else if index == CSR::TLBFLUSH as u32 {
             this.FlushTLB();
         }
@@ -383,38 +632,42 @@ class Emulator {
 
     fn FlushTLB(&mut this) {
         for i in 0..TLB_ENTRIES {
-            this.core->tlb_keys[i as usize] = 0;
+            this.core.tlb_keys[i as usize] = 0;
         }
     }
 
-    fn ReadTableEntry(&this, address: u32) -> u32 {
+    fn ReadTableEntry(&mut this, address: u32) -> u32 {
         let offset = (address & SDRAM_MASK & !3u32) as usize;
-        let mut entry = this.sdram[offset] as u32;
-        entry |= this.sdram[offset + 1] as u32 << 8;
-        entry |= this.sdram[offset + 2] as u32 << 16;
-        entry |= this.sdram[offset + 3] as u32 << 24;
+        if this.tracking {
+            this.CheckInitialized(address);
+        }
+
+        let mut entry = this.memory.sdram[offset] as u32;
+        entry |= this.memory.sdram[offset + 1] as u32 << 8;
+        entry |= this.memory.sdram[offset + 2] as u32 << 16;
+        entry |= this.memory.sdram[offset + 3] as u32 << 24;
         entry
     }
 
-    fn Translate(&mut this, address: u32, access: Access, physical: *mut u32) -> bool {
+    fn Translate(&mut this, address: u32, access: Access, physical: &mut u32) -> bool {
         if address < WINDOW_START {
             *physical = address;
-            return !this.core->user_mode;
+            return !this.core.user_mode;
         }
 
         let page = (address - WINDOW_START) >> PAGE_SHIFT;
-        let key = 0x80000000 | ((this.core->address_space & 0xF) << 18) | page;
+        let key = 0x80000000 | ((this.core.address_space & 0xF) << 18) | page;
         let slot = (page & (TLB_ENTRIES - 1)) as usize;
         let mut entry: u32 = 0;
 
-        if this.core->tlb_keys[slot] == key {
-            entry = this.core->tlb_entries[slot];
+        if this.core.tlb_keys[slot] == key {
+            entry = this.core.tlb_entries[slot];
         } else {
-            if (this.core->page_table_base & PTBASE_VALID) == 0 {
+            if (this.core.page_table_base & PTBASE_VALID) == 0 {
                 return false;
             }
 
-            let root = SDRAM_START | (this.core->page_table_base & 0x007FFC00);
+            let root = SDRAM_START | (this.core.page_table_base & 0x007FFC00);
             let directory = this.ReadTableEntry(root + (page >> 10) * 4);
 
             if (directory & PTE_VALID) == 0 {
@@ -428,8 +681,8 @@ class Emulator {
                 return false;
             }
 
-            this.core->tlb_keys[slot] = key;
-            this.core->tlb_entries[slot] = entry;
+            this.core.tlb_keys[slot] = key;
+            this.core.tlb_entries[slot] = entry;
         }
 
         if access == Access::Store && (entry & PTE_WRITE) == 0 {
@@ -446,10 +699,10 @@ class Emulator {
 
     fn ClearReservations(&mut this, address: u32) {
         for i in 0..this.core_count {
-            let core = this.cores[i as usize];
+            let core = &mut *this.cores[i as usize];
 
-            if core->reservation_valid && (core->reservation_address & !3u32) == (address & !3u32) {
-                core->reservation_valid = false;
+            if core.reservation_valid && (core.reservation_address & !3u32) == (address & !3u32) {
+                core.reservation_valid = false;
             }
         }
     }
@@ -470,11 +723,11 @@ class Emulator {
 
     fn Trap(&mut this, cause: u32, epc: u32, address: u32) {
         this.trapped = true;
-        this.core->reservation_valid = false;
-        (this.core->trap_pc, this.core->trap_cause, this.core->trap_address) = (epc, cause, address);
-        (this.core->previous_interrupt_enable, this.core->interrupt_enable) = (this.core->interrupt_enable, false);
-        (this.core->previous_user, this.core->user_mode) = (this.core->user_mode, false);
-        this.core->pc = this.core->trap_vector;
+        this.core.reservation_valid = false;
+        (this.core.trap_pc, this.core.trap_cause, this.core.trap_address) = (epc, cause, address);
+        (this.core.previous_interrupt_enable, this.core.interrupt_enable) = (this.core.interrupt_enable, false);
+        (this.core.previous_user, this.core.user_mode) = (this.core.user_mode, false);
+        this.core.pc = this.core.trap_vector;
     }
 
     fn IsCSROperation(&this, opcode: Opcode) -> bool {
@@ -488,7 +741,7 @@ class Emulator {
             return false;
         }
 
-        if !this.core->user_mode {
+        if !this.core.user_mode {
             return true;
         }
 
@@ -496,6 +749,35 @@ class Emulator {
             Opcode::ERET | Opcode::WFI | Opcode::HLT => false,
             Opcode::CSRRW | Opcode::CSRRS | Opcode::CSRRC | Opcode::CSRRWI | Opcode::CSRRSI | Opcode::CSRRCI => !writes && read_only,
             _ => true
+        }
+    }
+
+    pub fn TrackUninitialized(&mut this) {
+        this.written_bits.Clear();
+        this.written_bits.Resize(1024 * 1024);
+        this.tracking = true;
+    }
+
+    fn CheckInitialized(&mut this, address: u32) {
+        let offset = address & 0x7FFFFF;
+
+        if (this.written_bits[(offset >> 3) as usize] & (1u8 << (offset & 7) as u8)) != 0 {
+            return;
+        }
+
+        let pc = this.core.pc;
+
+        if this.uninitialized_pcs.Contains(&pc) || this.uninitialized_pcs.Length() >= 200 {
+            return;
+        }
+
+        this.uninitialized_pcs.PushBack(pc);
+        WriteLine("[UNINITIALIZED read of 0x" + String::FromInteger(address as u64, 16) + " at pc 0x" + String::FromInteger(pc as u64, 16) + "]");
+    }
+
+    pub fn FillSDRAM(&mut this, value: u32) {
+        for i in 0..(8 * 1024 * 1024) {
+            this.memory.sdram[i as usize] = ((value >> (8 * (i & 3))) & 0xFF) as u8;
         }
     }
 
@@ -515,13 +797,20 @@ class Emulator {
             0xFFFC => if this.IsUARTReady() { 1 } else { 0 },
             0xFFF4 => 0,
             0xFFE8 => this.cycle_counter as u32,
-            0xFFE4 => this.core->instruction_counter,
-            0xFFDC => this.core->timer_compare,
+            0xFFE4 => this.core.instruction_counter,
+            0xFFDC => this.core.timer_compare,
+            0xFFC8 => this.video_mode,
+            0xFFC4 => 0x40000000 | this.video_base,
+            0xFFC0 => (this.cycle_counter / CYCLES_PER_FRAME as u64) as u32,
             0xFFB8 => this.sd.Received() as u32,
             0xFFB4 => this.sd.PortStatus(),
             0xFFB0 => this.sd.divisor,
-            0xFFA8 => if this.core->ipi_pending { 1 } else { 0 },
+            0xFFA8 => if this.core.ipi_pending { 1 } else { 0 },
             0xFFA0 => this.core_count,
+            0xFF7C => 2,
+            0xFF78 => this.blit_stride,
+            0xFF74 => 0x40000000 | this.blit_target,
+            0xFF70 => 0x40000000 | this.blit_source,
             0xFFEC => (this.cycle_counter / CYCLES_PER_MS as u64) as u32,
             _ => {
                 let index = ((address - DEVICE_SPINLOCK_BASE) / 4) as usize;
@@ -538,11 +827,15 @@ class Emulator {
         } else if this.IsDevice(address) {
             ((this.ReadDevice(address) >> (8 * (address & 3))) & 0xFF) as u8
         } else if (address & 0xC0000000) == 0x80000000 {
-            this.flash[(address & 0x7FFFFF) as usize]
+            this.memory.flash[(address & 0x7FFFFF) as usize]
         } else if (address & 0xC0000000) == 0x40000000 {
-            this.sdram[(address & 0x7FFFFF) as usize]
+            if this.tracking {
+                this.CheckInitialized(address);
+            }
+
+            this.memory.sdram[(address & 0x7FFFFF) as usize]
         } else if address < 16384 {
-            this.bram[address as usize]
+            this.memory.bram[address as usize]
         } else {
             0
         }
@@ -561,6 +854,21 @@ class Emulator {
     }
 
     fn ReadWord(&mut this, address: u32) -> u32 {
+        if (address & 3) == 0 && !this.tracking {
+            let region = address & 0xC0000000;
+
+            if region == 0x40000000 {
+                let offset = (address & 0x7FFFFF) as usize;
+                return this.memory.sdram[offset] as u32 | (this.memory.sdram[offset + 1] as u32 << 8) | (this.memory.sdram[offset + 2] as u32 << 16) | (this.memory.sdram[offset + 3] as u32 << 24);
+            } else if region == 0x80000000 {
+                let offset = (address & 0x7FFFFF) as usize;
+                return this.memory.flash[offset] as u32 | (this.memory.flash[offset + 1] as u32 << 8) | (this.memory.flash[offset + 2] as u32 << 16) | (this.memory.flash[offset + 3] as u32 << 24);
+            } else if address < 16384 {
+                let offset = address as usize;
+                return this.memory.bram[offset] as u32 | (this.memory.bram[offset + 1] as u32 << 8) | (this.memory.bram[offset + 2] as u32 << 16) | (this.memory.bram[offset + 3] as u32 << 24);
+            }
+        }
+
         if this.following && this.IsDevice(address) {
             this.injected
         } else if this.IsDevice(address) {
@@ -577,23 +885,27 @@ class Emulator {
     fn WriteByte(&mut this, address: u32, value: u8) {
         this.RecordStore(address, (value as u32) << (8 * (address & 3)), 1u32 << (address & 3));
 
-        if address == 0xFFFF {
-            this.WriteOutput(value);
-        } else if address == 0xFFB8 {
-            this.sd.Transfer(value);
-        } else if address == 0xFFB4 {
-            this.sd.SetControl(value as u32);
-        } else if address == 0xFFB0 {
-            this.sd.divisor = if value == 0 { 1 } else { value as u32 };
-        } else if address == 0xFFF0 {
-            if !this.quiet {
-                WriteLine("[LEDs: 0x" + String::FromInteger(value as u64, 16) + ']');
-            }
-        } else if (address & 0xC0000000) == 0x40000000 {
-            this.ClearReservations(address);
-            this.sdram[(address & 0x7FFFFF) as usize] = value;
-        } else if address < 16384 {
-            this.bram[address as usize] = value;
+        match address {
+            0xFFFF => { this.WriteOutput(value); },
+            0xFFB8 => { this.sd.Transfer(value); },
+            0xFFB4 => { this.sd.SetControl(value as u32); },
+            0xFFB0 => { this.sd.divisor = if value == 0 { 1 } else { value as u32 }; },
+            0xFFF0 => {
+                if !this.quiet {
+                    WriteLine("[LEDs: 0x" + String::FromInteger(value as u64, 16) + ']');
+                }
+            },
+            _ if (address & 0xC0000000) == 0x40000000 => {
+                this.ClearReservations(address);
+                this.memory.sdram[(address & 0x7FFFFF) as usize] = value;
+
+                if this.tracking {
+                    let offset = address & 0x7FFFFF;
+                    this.written_bits[(offset >> 3) as usize] = this.written_bits[(offset >> 3) as usize] | (1u8 << (offset & 7) as u8);
+                }
+            },
+            _ if address < 16384 => { this.memory.bram[address as usize] = value; },
+            _ => {}
         }
     }
 
@@ -603,7 +915,19 @@ class Emulator {
     }
 
     fn WriteWord(&mut this, address: u32, value: u32) {
-        if address == 0xFFE0 || address == 0xFFF8 || address == 0xFFDC || address == 0xFFA8 || address == 0xFFA4 || address == 0xFFA0 || this.IsSpinlock(address) {
+        if (address & 0xC0000003) == 0x40000000 && !this.tracking {
+            this.RecordStore(address, value, 0xF);
+            this.ClearReservations(address);
+            let offset = (address & 0x7FFFFF) as usize;
+            this.memory.sdram[offset] = (value & 0xFF) as u8;
+            this.memory.sdram[offset + 1] = ((value >> 8) & 0xFF) as u8;
+            this.memory.sdram[offset + 2] = ((value >> 16) & 0xFF) as u8;
+            this.memory.sdram[offset + 3] = ((value >> 24) & 0xFF) as u8;
+            return;
+        }
+
+        if address == 0xFFE0 || address == 0xFFF8 || address == 0xFFDC || address == 0xFFC8 || address == 0xFFC4 || address == 0xFFA8 || address == 0xFFA4 || address == 0xFFA0 ||
+            address == 0xFF7C || address == 0xFF78 || address == 0xFF74 || address == 0xFF70 || this.IsSpinlock(address) {
             this.RecordStore(address, value, 0xF);
         }
 
@@ -619,25 +943,43 @@ class Emulator {
                 }
             },
             0xFFDC => {
-                this.core->timer_compare = value;
+                this.core.timer_compare = value;
+            },
+            0xFFC8 => {
+                this.video_mode = value & 3;
+            },
+            0xFFC4 => {
+                this.video_base = value & 0x7FFFFC;
             },
             0xFFA8 => {
                 for i in 0..this.core_count {
                     if (value & (1u32 << i)) != 0 {
-                        this.cores[i as usize]->ipi_pending = true;
+                        this.cores[i as usize].ipi_pending = true;
                     }
                 }
             },
             0xFFA4 => {
-                this.core->ipi_pending = false;
+                this.core.ipi_pending = false;
+            },
+            0xFF70 => {
+                this.blit_source = value & 0x7FFFFC;
+            },
+            0xFF74 => {
+                this.blit_target = value & 0x7FFFFC;
+            },
+            0xFF78 => {
+                this.blit_stride = value & 0x3FF;
+            },
+            0xFF7C => {
+                this.Blit(value & 0x1FF, (value >> 16) & 0x3FF);
             },
             0xFFA0 => {
                 for i in 1..this.core_count {
-                    let secondary = this.cores[i as usize];
+                    let secondary = &mut *this.cores[i as usize];
 
-                    if !secondary->running {
-                        secondary->Reset(value);
-                        secondary->running = true;
+                    if !secondary.running {
+                        secondary.Reset(value);
+                        secondary.running = true;
                     }
                 }
             },
@@ -645,6 +987,12 @@ class Emulator {
                 if this.IsSpinlock(address) {
                     this.spinlocks[((address - DEVICE_SPINLOCK_BASE) / 4) as usize] = false;
                     return;
+                }
+
+                if address == 0xFFD0 {
+                    this.video_cursor = value & 0xFFFF;
+                } else if address == 0xFFCC {
+                    this.video_scroll = value & 0x3F;
                 }
 
                 this.WriteByte(address, (value & 0xFF) as u8);
@@ -655,11 +1003,25 @@ class Emulator {
         }
     }
 
+    fn Blit(&mut this, width: u32, height: u32) {
+        for row in 0..height {
+            for word in 0..width {
+                let offset = (row * this.blit_stride + word) * 4;
+                let from = ((this.blit_source + offset) & 0x7FFFFF) as usize;
+                let to = ((this.blit_target + offset) & 0x7FFFFF) as usize;
+
+                for i in 0..(4 as usize) {
+                    this.memory.sdram[to + i] = this.memory.sdram[from + i];
+                }
+            }
+        }
+    }
+
     fn RunningCores(&this) -> u32 {
         let mut count: u32 = 0;
 
         for i in 0..this.core_count {
-            if this.cores[i as usize]->running && !this.cores[i as usize]->halted {
+            if this.cores[i as usize].running && !this.cores[i as usize].halted {
                 count += 1;
             }
         }
@@ -668,18 +1030,18 @@ class Emulator {
     }
 
     fn WaitForInterrupt(&mut this) {
-        if (this.core->interrupt_mask & (INTERRUPT_TIMER | INTERRUPT_UART | INTERRUPT_SOFTWARE)) == 0 { return; }
+        if (this.core.interrupt_mask & (INTERRUPT_TIMER | INTERRUPT_UART | INTERRUPT_SOFTWARE)) == 0 { return; }
 
         if this.RunningCores() > 1 {
-            this.core->waiting = true;
+            this.core.waiting = true;
             return;
         }
 
-        let timer_enabled = (this.core->interrupt_mask & INTERRUPT_TIMER) != 0;
-        let uart_enabled = (this.core->interrupt_mask & INTERRUPT_UART) != 0 && this.core->id == 0;
-        if this.core->ipi_pending && (this.core->interrupt_mask & INTERRUPT_SOFTWARE) != 0 { return; }
+        let timer_enabled = (this.core.interrupt_mask & INTERRUPT_TIMER) != 0;
+        let uart_enabled = (this.core.interrupt_mask & INTERRUPT_UART) != 0 && this.core.id == 0;
+        if this.core.ipi_pending && (this.core.interrupt_mask & INTERRUPT_SOFTWARE) != 0 { return; }
         if !timer_enabled && !uart_enabled { return; }
-        let cycles_until_deadline: i64 = if timer_enabled { (this.core->timer_compare - this.cycle_counter as u32) as i32 as i64 } else { 0 };
+        let cycles_until_deadline: i64 = if timer_enabled { (this.core.timer_compare - this.cycle_counter as u32) as i32 as i64 } else { 0 };
         this.Block(timer_enabled, cycles_until_deadline, uart_enabled);
     }
 
@@ -689,15 +1051,15 @@ class Emulator {
         let mut uart_enabled = false;
 
         for i in 0..this.core_count {
-            let core = this.cores[i as usize];
-            if !core->running || core->halted { continue; }
+            let core = &mut *this.cores[i as usize];
+            if !core.running || core.halted { continue; }
 
-            if (core->interrupt_mask & INTERRUPT_SOFTWARE) != 0 && core->ipi_pending {
+            if (core.interrupt_mask & INTERRUPT_SOFTWARE) != 0 && core.ipi_pending {
                 return;
             }
 
-            if (core->interrupt_mask & INTERRUPT_TIMER) != 0 {
-                let remaining = (core->timer_compare - this.cycle_counter as u32) as i32 as i64;
+            if (core.interrupt_mask & INTERRUPT_TIMER) != 0 {
+                let remaining = (core.timer_compare - this.cycle_counter as u32) as i32 as i64;
 
                 if !has_deadline || remaining < cycles_until_deadline {
                     cycles_until_deadline = remaining;
@@ -706,7 +1068,7 @@ class Emulator {
                 has_deadline = true;
             }
 
-            if (core->interrupt_mask & INTERRUPT_UART) != 0 && core->id == 0 {
+            if (core.interrupt_mask & INTERRUPT_UART) != 0 && core.id == 0 {
                 uart_enabled = true;
             }
         }
@@ -720,16 +1082,33 @@ class Emulator {
 
     fn Block(&mut this, has_deadline: bool, cycles_until_deadline: i64, uart_enabled: bool) {
         let mut elapsed_cycles: u64 = 0;
+        this.FeedKeys();
         this.uart_mutex.Lock();
         let started = Instant::Now();
 
         while (!uart_enabled || !this.uart_rx_ready) && (!has_deadline || (cycles_until_deadline > 0 && elapsed_cycles < cycles_until_deadline as u64)) {
-            let timeout = if has_deadline {
+            if this.shot_requested {
+                this.TakeShot();
+            }
+
+            let mut timeout = if has_deadline {
                 ((cycles_until_deadline as u64 - elapsed_cycles + CYCLES_PER_MS as u64 - 1) / CYCLES_PER_MS as u64) as u32
             } else { INFINITE };
 
+            if this.display.open && timeout > IDLE_SLICE_MS {
+                timeout = IDLE_SLICE_MS;
+            }
+
             this.uart_changed.Wait(&mut this.uart_mutex, timeout);
             elapsed_cycles = (started.Elapsed() * CLK_FREQ as f64) as u64;
+
+            if this.display.open {
+                this.uart_mutex.Unlock();
+                this.cycle_counter += elapsed_cycles;
+                this.RefreshDisplay();
+                this.cycle_counter -= elapsed_cycles;
+                this.uart_mutex.Lock();
+            }
         }
 
         this.uart_mutex.Unlock();
@@ -738,9 +1117,9 @@ class Emulator {
 
     fn AllWaiting(&this) -> bool {
         for i in 0..this.core_count {
-            let core = this.cores[i as usize];
+            let core = &mut *this.cores[i as usize];
 
-            if core->running && !core->halted && !core->waiting {
+            if core.running && !core.halted && !core.waiting {
                 return false;
             }
         }
@@ -749,20 +1128,20 @@ class Emulator {
     }
 
     fn Tick(&mut this) {
-        if this.core_count > 1 && this.cores[1]->running {
+        if this.core_count > 1 && this.cores[1].running {
             if this.AllWaiting() {
                 this.BlockAllCores();
             }
 
             for i in 0..this.core_count {
-                this.core = this.cores[i as usize];
+                this.core = &mut *this.cores[i as usize];
 
-                if this.core->running && !this.core->halted {
+                if this.core.running && !this.core.halted {
                     this.Step();
                 }
             }
 
-            this.core = this.cores[0];
+            this.core = &mut *this.cores[0];
         } else {
             this.Step();
         }
@@ -771,16 +1150,16 @@ class Emulator {
     }
 
     fn Step(&mut this) {
-        if this.core->waiting {
-            if this.GetPendingInterrupts(this.core->interrupt_mask) == 0 {
+        if this.core.waiting {
+            if this.GetPendingInterrupts(this.core.interrupt_mask) == 0 {
                 return;
             }
 
-            this.core->waiting = false;
+            this.core.waiting = false;
         }
 
-        let interrupts = if this.core->interrupt_enable && !this.following {
-            this.GetPendingInterrupts(this.core->interrupt_mask)
+        let interrupts = if this.core.interrupt_enable && !this.following {
+            this.GetPendingInterrupts(this.core.interrupt_mask)
         } else { 0 };
 
         if interrupts != 0 {
@@ -792,30 +1171,30 @@ class Emulator {
                 TrapCause::Software as u32
             };
 
-            this.Trap(cause, this.core->pc, 0);
+            this.Trap(cause, this.core.pc, 0);
         }
 
         let mut fetch_address: u32 = 0;
 
-        if !this.Translate(this.core->pc, Access::Fetch, &mut fetch_address) {
-            this.Trap(TrapCause::InstructionFault as u32, this.core->pc, this.core->pc);
+        if !this.Translate(this.core.pc, Access::Fetch, &mut fetch_address) {
+            this.Trap(TrapCause::InstructionFault as u32, this.core.pc, this.core.pc);
             return;
         }
 
         if this.profiler.enabled {
-            this.profiler.Record(if this.core->user_mode { this.core->page_table_base } else { 0 }, this.core->pc);
+            this.profiler.Record(if this.core.user_mode { this.core.page_table_base } else { 0 }, this.core.pc);
         }
 
         let word = this.ReadWord(fetch_address);
         let raw_opcode = word >> OPCODE_SHIFT;
-        let opcode = raw_opcode as Opcode;
+        let opcode = unsafe { raw_opcode as Opcode };
         let (reg0, reg1, reg2) = ((word >> REG0_SHIFT) & 0x1F, (word >> REG1_SHIFT) & 0x1F, (word >> REG2_SHIFT) & 0x1F);
         let (imm16, imm21, imm26) = (word & IMM16_MASK, word & IMM21_MASK, word & IMM26_MASK);
         let (simm16, simm21, simm26) = (((imm16 as i32) ^ (1 << 15)) - (1 << 15), ((imm21 as i32) ^ (1 << 20)) - (1 << 20), ((imm26 as i32) ^ (1 << 25)) - (1 << 25));
         let writes_csr = opcode == Opcode::CSRRW || opcode == Opcode::CSRRWI || reg1 != 0;
 
         if (raw_opcode > Opcode::FENCE as u32 && raw_opcode != Opcode::HLT as u32) || !this.IsAllowed(opcode, imm16, writes_csr) {
-            this.Trap(TrapCause::IllegalInstruction as u32, this.core->pc, word);
+            this.Trap(TrapCause::IllegalInstruction as u32, this.core.pc, word);
             return;
         }
 
@@ -837,12 +1216,12 @@ class Emulator {
             this.last_virtual = virtual_address;
 
             if !this.Translate(virtual_address, if is_store { Access::Store } else { Access::Load }, &mut address) {
-                this.Trap(if is_store { TrapCause::StoreFault as u32 } else { TrapCause::LoadFault as u32 }, this.core->pc, virtual_address);
+                this.Trap(if is_store { TrapCause::StoreFault as u32 } else { TrapCause::LoadFault as u32 }, this.core.pc, virtual_address);
                 return;
             }
         }
 
-        let mut next_pc = this.core->pc + 4;
+        let mut next_pc = this.core.pc + 4;
 
         match opcode {
             Opcode::NOP => {},
@@ -865,59 +1244,62 @@ class Emulator {
                 this.SetRegister(reg0, imm21 << 11);
             },
             Opcode::AUIPC => {
-                this.SetRegister(reg0, this.core->pc + (imm21 << 11));
+                this.SetRegister(reg0, this.core.pc + (imm21 << 11));
             },
             Opcode::SB => {
                 this.WriteByte(address, (this.GetRegister(reg0) & 0xFF) as u8);
+                this.TextStore(address, (this.GetRegister(reg0) & 0xFF) * 0x0101);
             },
             Opcode::SH => {
                 this.WriteHalf(address, (this.GetRegister(reg0) & 0xFFFF) as u16);
+                this.TextStore(address, this.GetRegister(reg0));
             },
             Opcode::SW => {
                 this.WriteWord(address, this.GetRegister(reg0));
+                this.TextStore(address, this.GetRegister(reg0));
             },
             Opcode::B => {
-                next_pc = (this.core->pc as i32 + (simm26 << 2)) as u32;
+                next_pc = (this.core.pc as i32 + (simm26 << 2)) as u32;
             },
             Opcode::BR => {
                 next_pc = this.GetRegister(reg0);
             },
             Opcode::BL => {
-                this.SetRegister(reg0, this.core->pc + 4);
-                next_pc = (this.core->pc as i32 + (simm21 << 2)) as u32;
+                this.SetRegister(reg0, this.core.pc + 4);
+                next_pc = (this.core.pc as i32 + (simm21 << 2)) as u32;
             },
             Opcode::BLR => {
-                this.SetRegister(reg0, this.core->pc + 4);
+                this.SetRegister(reg0, this.core.pc + 4);
                 next_pc = this.GetRegister(reg1);
             },
             Opcode::BEQ => {
                 if this.GetRegister(reg0) == this.GetRegister(reg1) {
-                    next_pc = (this.core->pc as i32 + (simm16 << 2)) as u32;
+                    next_pc = (this.core.pc as i32 + (simm16 << 2)) as u32;
                 }
             },
             Opcode::BNE => {
                 if this.GetRegister(reg0) != this.GetRegister(reg1) {
-                    next_pc = (this.core->pc as i32 + (simm16 << 2)) as u32;
+                    next_pc = (this.core.pc as i32 + (simm16 << 2)) as u32;
                 }
             },
             Opcode::BLT => {
                 if (this.GetRegister(reg0) as i32) < (this.GetRegister(reg1) as i32) {
-                    next_pc = (this.core->pc as i32 + (simm16 << 2)) as u32;
+                    next_pc = (this.core.pc as i32 + (simm16 << 2)) as u32;
                 }
             },
             Opcode::BLTU => {
                 if this.GetRegister(reg0) < this.GetRegister(reg1) {
-                    next_pc = (this.core->pc as i32 + (simm16 << 2)) as u32;
+                    next_pc = (this.core.pc as i32 + (simm16 << 2)) as u32;
                 }
             },
             Opcode::BGE => {
                 if (this.GetRegister(reg0) as i32) >= (this.GetRegister(reg1) as i32) {
-                    next_pc = (this.core->pc as i32 + (simm16 << 2)) as u32;
+                    next_pc = (this.core.pc as i32 + (simm16 << 2)) as u32;
                 }
             },
             Opcode::BGEU => {
                 if this.GetRegister(reg0) >= this.GetRegister(reg1) {
-                    next_pc = (this.core->pc as i32 + (simm16 << 2)) as u32;
+                    next_pc = (this.core.pc as i32 + (simm16 << 2)) as u32;
                 }
             },
             Opcode::SLT => {
@@ -1028,19 +1410,19 @@ class Emulator {
                 this.SetRegister(reg0, old);
             },
             Opcode::ECALL => {
-                this.Trap(TrapCause::SystemCall as u32, this.core->pc + 4, 0);
-                this.core->instruction_counter += 1;
+                this.Trap(TrapCause::SystemCall as u32, this.core.pc + 4, 0);
+                this.core.instruction_counter += 1;
                 return;
             },
             Opcode::EBREAK => {
-                this.Trap(TrapCause::Breakpoint as u32, this.core->pc, this.core->pc);
+                this.Trap(TrapCause::Breakpoint as u32, this.core.pc, this.core.pc);
                 return;
             },
             Opcode::ERET => {
-                this.core->reservation_valid = false;
-                next_pc = this.core->trap_pc;
-                (this.core->interrupt_enable, this.core->previous_interrupt_enable) = (this.core->previous_interrupt_enable, true);
-                (this.core->user_mode, this.core->previous_user) = (this.core->previous_user, false);
+                this.core.reservation_valid = false;
+                next_pc = this.core.trap_pc;
+                (this.core.interrupt_enable, this.core.previous_interrupt_enable) = (this.core.previous_interrupt_enable, true);
+                (this.core.user_mode, this.core.previous_user) = (this.core.previous_user, false);
             },
             Opcode::WFI => {
                 if !this.following {
@@ -1049,13 +1431,13 @@ class Emulator {
             },
             Opcode::LR => {
                 let value = this.ReadWord(address);
-                (this.core->reservation_valid, this.core->reservation_address) = (true, address);
+                (this.core.reservation_valid, this.core.reservation_address) = (true, address);
                 this.SetRegister(reg0, value);
             },
             Opcode::SC => {
-                let success = this.core->reservation_valid && (this.core->reservation_address & !3u32) == (address & !3u32) && (!this.following || this.injected == 0);
+                let success = this.core.reservation_valid && (this.core.reservation_address & !3u32) == (address & !3u32) && (!this.following || this.injected == 0);
                 if success { this.WriteWord(address, this.GetRegister(reg2)); }
-                this.core->reservation_valid = false;
+                this.core.reservation_valid = false;
                 this.SetRegister(reg0, if success { 0 } else { 1 });
             },
             Opcode::AMO => {
@@ -1065,21 +1447,37 @@ class Emulator {
             },
             Opcode::FENCE => {},
             Opcode::HLT => {
-                this.core->halted = true;
+                this.core.halted = true;
             }
         }
 
-        this.core->pc = next_pc;
-        this.core->instruction_counter += 1;
+        this.core.pc = next_pc;
+        this.core.instruction_counter += 1;
     }
 
     fn WriteOutput(&mut this, value: u8) {
+        this.display.Output(value);
+
+        if !this.stop_text.Empty() {
+            this.output_tail.PushBack(value);
+
+            if this.output_tail.Length() > OUTPUT_TAIL {
+                this.output_tail = Vector<u8>(this.output_tail.AsSlice()[this.output_tail.Length() - OUTPUT_TAIL / 2..]);
+            }
+
+            let (shown, wanted) = (this.output_tail.Length(), this.stop_text.Length());
+
+            if shown >= wanted && this.output_tail.AsSlice()[shown - wanted..] == this.stop_text.AsBytes() {
+                this.Stop();
+            }
+        }
+
         if (value & 0xC0) == 0x80 && this.output_needed > 0 {
-            this.output_pending += value as i8;
+            this.output_pending.PushBack(value);
             this.output_needed -= 1;
 
             if this.output_needed == 0 {
-                Write(this.output_pending);
+                WriteBytes(this.output_pending.AsSlice());
                 this.output_pending.Clear();
             }
 
@@ -1087,16 +1485,17 @@ class Emulator {
         }
 
         if !this.output_pending.Empty() {
-            Write(this.output_pending);
+            WriteBytes(this.output_pending.AsSlice());
             this.output_pending.Clear();
         }
 
         this.output_needed = if value >= 0xF0 && value < 0xF8 { 3 } else if value >= 0xE0 && value < 0xF0 { 2 } else if value >= 0xC0 && value < 0xE0 { 1 } else { 0 };
 
-        if this.output_needed > 0 {
-            this.output_pending += value as i8;
-        } else {
-            Write((value as i8).ToString());
+        this.output_pending.PushBack(value);
+
+        if this.output_needed == 0 {
+            WriteBytes(this.output_pending.AsSlice());
+            this.output_pending.Clear();
         }
     }
 
@@ -1131,17 +1530,14 @@ class Emulator {
         this.uart_mutex.Unlock();
     }
 
-    fn Receive(&mut this, mut sequence: *i8) {
-        while *sequence != '\0' {
-            this.Receive(*sequence as u8);
-            sequence += 1;
-        }
+    fn Receive(&mut this, sequence: &str) {
+        for byte in sequence.AsBytes() { this.Receive(byte); }
     }
 
     fn ReceiveKey(&mut this, record: &ConsoleInputRecord, high_surrogate: &mut u32) {
         let sequence = KeySequence(record.virtual_key as u32);
 
-        if sequence != null {
+        if !sequence.Empty() {
             this.Receive(sequence);
             return;
         }
@@ -1149,37 +1545,55 @@ class Emulator {
         let character = record.character as u32;
 
         if character >= 0xD800 && character < 0xDC00 {
-            high_surrogate = character;
+            *high_surrogate = character;
         } else if character >= 0xDC00 && character < 0xE000 {
             if high_surrogate != 0 {
                 this.ReceiveCode(0x10000 + ((high_surrogate - 0xD800) << 10) + (character & 0x3FF));
             }
 
-            high_surrogate = 0;
+            *high_surrogate = 0;
         } else if character != 0 {
-            high_surrogate = 0;
+            *high_surrogate = 0;
             this.ReceiveCode(character);
         }
     }
 
     fn UARTThread(&mut this) {
-        let input = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, 0, null);
+        let standard = GetStdHandle(STD_INPUT_HANDLE);
+        let kind = unsafe { GetFileType(standard) };
+
+        if kind == FILE_TYPE_PIPE || kind == FILE_TYPE_DISK {
+            let mut character: u8 = 0;
+            let mut count: u32 = 0;
+
+            while unsafe { ReadFile(standard, &mut character, 1, &mut count, null) != 0 } && count == 1 {
+                if character == SHOT_KEY && !this.shot_prefix.Empty() {
+                    this.RequestShot();
+                } else {
+                    this.Receive(character);
+                }
+            }
+
+            return;
+        }
+
+        let input = unsafe { CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, 0, null) };
         let mut high_surrogate: u32 = 0;
 
         loop {
             let mut mode: u32 = 0;
-            let has_mode = GetConsoleMode(input, &mut mode) != 0;
+            let has_mode = unsafe { GetConsoleMode(input, &mut mode) != 0 };
 
             if has_mode {
-                SetConsoleMode(input, mode & !ENABLE_PROCESSED_INPUT);
+                unsafe { SetConsoleMode(input, mode & !ENABLE_PROCESSED_INPUT); }
             }
 
             let mut record = ConsoleInputRecord();
             let mut count: u32 = 0;
-            let read = ReadConsoleInputW(input, &mut record, 1, &mut count) != 0;
+            let read = unsafe { ReadConsoleInputW(input, &mut record, 1, &mut count) != 0 };
 
             if has_mode {
-                SetConsoleMode(input, mode);
+                unsafe { SetConsoleMode(input, mode); }
             }
 
             if !read {
@@ -1193,7 +1607,7 @@ class Emulator {
             let repeats = if record.repeat_count == 0 { 1 } else { record.repeat_count as u32 };
 
             for _ in 0..repeats {
-                this.ReceiveKey(record, high_surrogate);
+                this.ReceiveKey(&record, &mut high_surrogate);
             }
         }
     }
@@ -1201,16 +1615,16 @@ class Emulator {
     fn Mismatch(&this, count: u32, line: &String, reason: &String) -> i32 {
         WriteLine("FOLLOW MISMATCH at record " + String::FromInteger(count as u64) + ": " + reason);
         WriteLine("  record:   " + line);
-        WriteLine("  emulator: pc " + String::FromInteger(this.core->pc as u64, 16) + " write " + (if this.written { String::FromInteger(this.written_index as u64) + "=" + String::FromInteger(this.written_value as u64, 16) } else { "-".ToString() }) +
+        WriteLine("  emulator: pc " + String::FromInteger(this.core.pc as u64, 16) + " write " + (if this.written { String::FromInteger(this.written_index as u64) + "=" + String::FromInteger(this.written_value as u64, 16) } else { "-".ToString() }) +
             " store " + String::FromInteger(this.store_address as u64, 16) + "=" + String::FromInteger(this.store_data as u64, 16) + "/" + String::FromInteger(this.store_mask as u64, 16) +
-            " cause " + String::FromInteger(this.core->trap_cause as u64, 16) + " epc " + String::FromInteger(this.core->trap_pc as u64, 16) + " badaddr " + String::FromInteger(this.core->trap_address as u64, 16));
+            " cause " + String::FromInteger(this.core.trap_cause as u64, 16) + " epc " + String::FromInteger(this.core.trap_pc as u64, 16) + " badaddr " + String::FromInteger(this.core.trap_address as u64, 16));
         1
     }
 
     fn AllHalted(&this) -> bool {
         for i in 0..this.core_count {
-            let core = this.cores[i as usize];
-            if core->running && !core->halted { return false; }
+            let core = &mut *this.cores[i as usize];
+            if core.running && !core.halted { return false; }
         }
 
         true
@@ -1233,9 +1647,8 @@ class Emulator {
             let mut index: u32 = 0;
 
             if fields[0].StartsWith("C") {
-                let number = fields[0].SubString(1).ToUnsignedInteger();
-                if number.IsNone() { continue; }
-                index = number.Unwrap() as u32;
+                let Some(number) = fields[0].SubString(1).ToUnsignedInteger() else { continue; };
+                index = number as u32;
                 base = 1;
             }
 
@@ -1244,17 +1657,17 @@ class Emulator {
             (this.trapped, this.written, this.store_mask, this.store_data, this.store_address) = (false, false, 0, 0, 0);
 
             if index >= this.core_count {
-                return this.Mismatch(count, line, "record for core " + String::FromInteger(index as u64) + ", but only " + String::FromInteger(this.core_count as u64) + " cores are emulated; pass --cores".ToString());
+                return this.Mismatch(count, &line, "record for core " + String::FromInteger(index as u64) + ", but only " + String::FromInteger(this.core_count as u64) + " cores are emulated; pass --cores".ToString());
             }
 
-            this.core = this.cores[index as usize];
+            this.core = &mut *this.cores[index as usize];
 
-            if !this.core->running {
-                return this.Mismatch(count, line, "record for a core that has not been started".ToString());
+            if !this.core.running {
+                return this.Mismatch(count, &line, "record for a core that has not been started".ToString());
             }
 
-            this.core->waiting = false;
-            let pc = this.core->pc;
+            this.core.waiting = false;
+            let pc = this.core.pc;
 
             if fields[base] == "P" {
                 let address = fields[base + 1].ToInteger(16).Unwrap() as u32;
@@ -1262,18 +1675,18 @@ class Emulator {
                 let slot = index as usize;
 
                 if this.ahead[slot] {
-                    return this.Mismatch(count, line, "second transaction before the first one committed".ToString());
+                    return this.Mismatch(count, &line, "second transaction before the first one committed".ToString());
                 }
 
                 this.injected = value;
                 this.Step();
 
                 if this.trapped {
-                    return this.Mismatch(count, line, "emulator trapped at a transaction".ToString());
+                    return this.Mismatch(count, &line, "emulator trapped at a transaction".ToString());
                 }
 
                 if (this.last_virtual & !3u32) != (address & !3u32) {
-                    return this.Mismatch(count, line, "different transaction address".ToString());
+                    return this.Mismatch(count, &line, "different transaction address".ToString());
                 }
 
                 this.ahead[slot] = true;
@@ -1292,7 +1705,7 @@ class Emulator {
 
             if fields[base] == "X" {
                 if this.ahead[index as usize] {
-                    return this.Mismatch(count, line, "trap between a transaction and its commit".ToString());
+                    return this.Mismatch(count, &line, "trap between a transaction and its commit".ToString());
                 }
 
                 let cause = fields[base + 1].ToInteger(16).Unwrap() as u32;
@@ -1301,7 +1714,7 @@ class Emulator {
 
                 if (cause & 0x80000000) != 0 {
                     if pc != epc {
-                        return this.Mismatch(count, line, "interrupt at a different pc".ToString());
+                        return this.Mismatch(count, &line, "interrupt at a different pc".ToString());
                     }
 
                     this.Trap(cause, pc, 0);
@@ -1310,8 +1723,8 @@ class Emulator {
 
                 this.Step();
 
-                if !this.trapped || this.core->trap_cause != cause || this.core->trap_pc != epc || this.core->trap_address != address {
-                    return this.Mismatch(count, line, "different trap".ToString());
+                if !this.trapped || this.core.trap_cause != cause || this.core.trap_pc != epc || this.core.trap_address != address {
+                    return this.Mismatch(count, &line, "different trap".ToString());
                 }
 
                 continue;
@@ -1328,7 +1741,7 @@ class Emulator {
 
             if this.ahead[slot] {
                 if this.ahead_pc[slot] != record_pc {
-                    return this.Mismatch(count, line, "commit of a different instruction than the transaction".ToString());
+                    return this.Mismatch(count, &line, "commit of a different instruction than the transaction".ToString());
                 }
 
                 this.ahead[slot] = false;
@@ -1337,7 +1750,7 @@ class Emulator {
                 this.last_virtual = this.ahead_virtual[slot];
             } else {
                 if pc != record_pc {
-                    return this.Mismatch(count, line, "different pc".ToString());
+                    return this.Mismatch(count, &line, "different pc".ToString());
                 }
 
                 this.injected = value;
@@ -1345,13 +1758,13 @@ class Emulator {
             }
 
             if this.trapped {
-                return this.Mismatch(count, line, "emulator trapped".ToString());
+                return this.Mismatch(count, &line, "emulator trapped".ToString());
             }
 
             let written_rd = if this.written { this.written_index } else { 0 };
 
             if written_rd != rd || (rd != 0 && this.written_value != value) {
-                return this.Mismatch(count, line, "different register write".ToString());
+                return this.Mismatch(count, &line, "different register write".ToString());
             }
 
             let mut bits: u32 = 0;
@@ -1361,7 +1774,7 @@ class Emulator {
             }
 
             if this.store_mask != mask || (mask != 0 && ((this.last_virtual & !3u32) != address || (this.store_data & bits) != (data & bits))) {
-                return this.Mismatch(count, line, "different store".ToString());
+                return this.Mismatch(count, &line, "different store".ToString());
             }
 
             if this.AllHalted() {
@@ -1369,17 +1782,38 @@ class Emulator {
             }
         }
 
-        WriteLine("FOLLOW OK " + String::FromInteger(count as u64) + " records, " + (if this.cores[0]->halted { "halted" } else { "not halted" }));
+        WriteLine("FOLLOW OK " + String::FromInteger(count as u64) + " records, " + (if this.cores[0].halted { "halted" } else { "not halted" }));
         0
     }
 
+    fn Stop(&mut this) {
+        if !this.screen_path.Empty() && !this.WriteScreen(&this.screen_path) {
+            WriteLine("[Cannot write the screen to '" + this.screen_path + "']");
+            Exit(1);
+        }
+
+        if this.profiler.enabled {
+            this.profiler.Dump();
+        }
+
+        WriteLine("");
+        WriteLine("[STOPPED at cycle " + String::FromInteger(this.cycle_counter) + "]");
+        Exit(0);
+    }
+
     pub fn Emulate(&mut this) {
-        SetConsoleOutputCP(UTF8_CODE_PAGE);
-        let mut uart_thread = Thread(Emulator::UARTThread as ThreadFunction, this);
+        unsafe { SetConsoleOutputCP(UTF8_CODE_PAGE); }
+        let mut uart_thread = unsafe { Thread(Emulator::UARTThread as ThreadFunction, this) };
         uart_thread.Detach();
 
-        while !this.cores[0]->halted {
+        while !this.cores[0].halted {
             this.Tick();
+
+            if this.display.open {
+                this.PollDisplay();
+            } else {
+                this.PollHeadless();
+            }
         }
 
         if this.profiler.enabled {

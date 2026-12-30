@@ -14,13 +14,16 @@
  * limitations under the License.
  */
 
-#[include "std/io", "std/file", "std/str", "std/map" : *]
+use std::file::{EntryKind, File, ListFolder};
+use std::io::WriteLine;
+use std::map::Map;
+use std::path::Path;
 
 class Stats {
-    pub hardware_counts: Map<String, usize>,
-    pub software_counts: Map<String, usize>,
-    pub toolchain_counts: Map<String, usize>,
-    pub other_counts: Map<String, usize>
+    pub hardware_counts = Map<String, usize>(),
+    pub software_counts = Map<String, usize>(),
+    pub toolchain_counts = Map<String, usize>(),
+    pub other_counts = Map<String, usize>()
 }
 
 fn GetLineCount(path: &String) -> usize {
@@ -28,7 +31,7 @@ fn GetLineCount(path: &String) -> usize {
     if content.Empty() { return 0; }
     let lines = content.Count('\n');
 
-    if content[content.Length() - 1] != '\n' {
+    if content[content.Length() - 1] != b'\n' {
         return lines + 1;
     }
 
@@ -37,44 +40,44 @@ fn GetLineCount(path: &String) -> usize {
 
 fn ProcessDirectory(directory: &String, stats: &mut Stats) {
     let entries = match ListFolder(directory) {
-        Result<Vector<FolderEntry>, IOError>::Ok(entries) => entries,
-        Result<Vector<FolderEntry>, IOError>::Err(_) => {
+        Ok(entries) => entries,
+        Err(_) => {
             return;
         }
     };
 
     for entry in entries {
-        let path = JoinPath(directory, entry.name);
+        let path = Path(directory).Join(&entry.name);
 
         if entry.kind == EntryKind::Folder {
-            ProcessDirectory(path, stats);
-        } else if SplitExtension(entry.name).1 == ".zir" {
-            let lines = GetLineCount(path);
+            ProcessDirectory(path.Text(), stats);
+        } else if path.Extension() == "zir" {
+            let lines = GetLineCount(path.Text());
 
-            if path.Contains("src") {
-                let toolchain = SplitPath(path).0;
+            if path.Text().Contains("src") {
+                let toolchain = path.Parent().ToString();
 
-                if stats.toolchain_counts.Has(toolchain) {
-                    stats.toolchain_counts[toolchain] += lines;
+                if stats.toolchain_counts.Contains(&toolchain) {
+                    stats.toolchain_counts[&toolchain] += lines;
                 } else {
-                    stats.toolchain_counts[toolchain] = lines;
+                    stats.toolchain_counts[&toolchain] = lines;
                 }
             } else if entry.name == "program.zir" {
-                stats.software_counts[path] = lines;
+                stats.software_counts[path.ToString()] = lines;
             } else {
-                stats.other_counts[path] = lines;
+                stats.other_counts[path.ToString()] = lines;
             }
-        } else if SplitExtension(entry.name).1 == ".sv" {
-            stats.hardware_counts[path] = GetLineCount(path);
-        } else if SplitExtension(entry.name).1 == ".s" {
+        } else if path.Extension() == "sv" {
+            stats.hardware_counts[path.ToString()] = GetLineCount(path.Text());
+        } else if path.Extension() == "s" {
             if entry.name != "program.s" {
-                stats.software_counts[path] = GetLineCount(path);
+                stats.software_counts[path.ToString()] = GetLineCount(path.Text());
             }
         }
     }
 }
 
-fn PrintMap(title: *i8, map: Map<String, usize>) -> usize {
+fn PrintMap(title: &str, map: Map<String, usize>) -> usize {
     let mut total: usize = 0;
     WriteLine("--- " + title.ToString() + " ---");
 
@@ -87,13 +90,13 @@ fn PrintMap(title: *i8, map: Map<String, usize>) -> usize {
     total
 }
 
-fn Main(args: &mut Vector<String>) -> i32 {
-    let mut stats: Stats;
+fn Main(args: Vector<String>) -> i32 {
+    let mut stats = Stats();
     ProcessDirectory(".".ToString(), &mut stats);
-    let hardware_total = PrintMap("Hardware", stats.hardware_counts);
-    let software_total = PrintMap("Software", stats.software_counts);
-    let toolchain_total = PrintMap("Toolchain", stats.toolchain_counts);
-    let other_total = PrintMap("Other", stats.other_counts);
+    let hardware_total = PrintMap("Hardware", stats.hardware_counts.Copy());
+    let software_total = PrintMap("Software", stats.software_counts.Copy());
+    let toolchain_total = PrintMap("Toolchain", stats.toolchain_counts.Copy());
+    let other_total = PrintMap("Other", stats.other_counts.Copy());
     let total = hardware_total + software_total + toolchain_total + other_total;
     WriteLine("==========================================");
     WriteLine("TOTAL LINES:  " + String::FromInteger(total as i64) + " lines");

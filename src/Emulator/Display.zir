@@ -1,0 +1,356 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::str::FromC;
+use vendor::sdl3::*;
+
+pub const SCREEN_WIDTH: u32 = 800;
+pub const SCREEN_HEIGHT: u32 = 600;
+const MOUSE_PRESS: u32 = 1000;
+const MOUSE_DRAG: u32 = 1002;
+const MOUSE_MOTION: u32 = 1003;
+const MOUSE_SGR: u32 = 1006;
+const MOUSE_PIXELS: u32 = 1016;
+const KEY_QUEUE_LIMIT: usize = 256;
+const WINDOW_PIXELS_QUERY: u32 = 14;
+const WINDOW_CELLS_QUERY: u32 = 18;
+
+fn KeyCodeSequence(key: u32) -> &str {
+    match key {
+        SDLK_RIGHT => "\x1B[C",
+        SDLK_LEFT => "\x1B[D",
+        SDLK_DOWN => "\x1B[B",
+        SDLK_UP => "\x1B[A",
+        SDLK_HOME => "\x1B[H",
+        SDLK_END => "\x1B[F",
+        SDLK_DELETE => "\x1B[3~",
+        SDLK_RETURN => "\r",
+        SDLK_BACKSPACE => "\x08",
+        SDLK_TAB => "\t",
+        SDLK_ESCAPE => "\x1B",
+        _ => ""
+    }
+}
+
+pub class Display {
+    pub open = false,
+    pub error = String(),
+    pub pixels = Vector<u32>(),
+    window: *mut SDL_Window = null,
+    renderer: *mut SDL_Renderer = null,
+    texture: *mut SDL_Texture = null,
+    fullscreen = false,
+    mouse_tracking: u32 = 0,
+    mouse_sgr = false,
+    mouse_pixels = false,
+    output_private = false,
+    output_dollar = false,
+    cursor_row: u32 = 1,
+    cursor_column: u32 = 1,
+    mouse_buttons: u32 = 0,
+    mouse_x = -1,
+    mouse_y = -1,
+    output_state: u32 = 0,
+    output_number: u32 = 0,
+    output_numbers = Vector<u32>(),
+    keys = Vector<u8>(),
+    key_read: usize = 0;
+
+    fn Fail(&mut this, step: &str) -> bool {
+        this.error = step + " failed: " + unsafe { FromC(SDL_GetError()) };
+        false
+    }
+
+    pub fn Open(&mut this, title: &str) -> bool {
+        if unsafe { !SDL_Init(SDL_INIT_VIDEO) } {
+            return this.Fail("SDL_Init");
+        }
+
+        this.window = unsafe { SDL_CreateWindow(title.ToString().Data(), SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, SDL_WINDOW_RESIZABLE) };
+
+        if this.window == null {
+            return this.Fail("SDL_CreateWindow");
+        }
+
+        this.renderer = unsafe { SDL_CreateRenderer(this.window, null) };
+
+        if this.renderer == null {
+            return this.Fail("SDL_CreateRenderer");
+        }
+
+        this.texture = unsafe { SDL_CreateTexture(this.renderer, SDL_PixelFormat::SDL_PIXELFORMAT_XRGB8888, SDL_TextureAccess::SDL_TEXTUREACCESS_STREAMING, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32) };
+
+        if this.texture == null {
+            return this.Fail("SDL_CreateTexture");
+        }
+
+        unsafe {
+            SDL_SetTextureScaleMode(this.texture, SDL_ScaleMode::SDL_SCALEMODE_NEAREST);
+            SDL_SetRenderLogicalPresentation(this.renderer, SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32, SDL_RendererLogicalPresentation::SDL_LOGICAL_PRESENTATION_LETTERBOX);
+            SDL_StartTextInput(this.window);
+        }
+
+        this.pixels.Resize((SCREEN_WIDTH * SCREEN_HEIGHT) as usize);
+        this.open = true;
+        true
+    }
+
+    pub fn Present(&mut this) {
+        unsafe {
+            SDL_UpdateTexture(this.texture, null, this.pixels.Data() as *void, (SCREEN_WIDTH * 4) as i32);
+            SDL_RenderClear(this.renderer);
+            SDL_RenderTexture(this.renderer, this.texture, null, null);
+            SDL_RenderPresent(this.renderer);
+        }
+    }
+
+    fn Push(&mut this, sequence: &str) {
+        for byte in sequence.AsBytes() { this.keys.PushBack(byte); }
+    }
+
+    fn PushNumber(&mut this, value: u32) {
+        for byte in String::FromInteger(value as u64).AsBytes() {
+            this.keys.PushBack(byte);
+        }
+    }
+
+    fn ReportMouse(&mut this, button: u32, x: i32, y: i32, release: bool) {
+        if !this.mouse_sgr || ((button & 32) != 0 && this.keys.Length() - this.key_read > KEY_QUEUE_LIMIT) {
+            return;
+        }
+
+        let column = if this.mouse_pixels { x + 1 } else { x / 8 + 1 };
+        let row = if this.mouse_pixels { y + 1 } else { y / 16 + 1 };
+        this.Push("\x1B[<");
+        this.PushNumber(button);
+        this.Push(";");
+        this.PushNumber(column as u32);
+        this.Push(";");
+        this.PushNumber(row as u32);
+        this.Push(if release { "m" } else { "M" });
+    }
+
+    fn MousePosition(&this, x: f32, y: f32) -> (i32, i32) {
+        let (x, y) = (x as i32, y as i32);
+        let clamped_x = if x < 0 { 0 } else if x >= SCREEN_WIDTH as i32 { SCREEN_WIDTH as i32 - 1 } else { x };
+        let clamped_y = if y < 0 { 0 } else if y >= SCREEN_HEIGHT as i32 { SCREEN_HEIGHT as i32 - 1 } else { y };
+        (clamped_x, clamped_y)
+    }
+
+    fn HandleMouse(&mut this, event: &SDL_Event, kind: i32) {
+        if this.mouse_tracking == 0 {
+            return;
+        }
+
+        if kind == SDL_EventType::SDL_EVENT_MOUSE_MOTION as i32 {
+            let motion = unsafe { &*(event as *SDL_Event as *SDL_MouseMotionEvent) };
+            let (x, y) = this.MousePosition(motion.x, motion.y);
+            let moved = if this.mouse_pixels { x != this.mouse_x || y != this.mouse_y } else { x / 8 != this.mouse_x / 8 || y / 16 != this.mouse_y / 16 };
+            (this.mouse_x, this.mouse_y) = (x, y);
+
+            if !moved {
+                return;
+            }
+
+            if this.mouse_buttons != 0 && this.mouse_tracking >= MOUSE_DRAG {
+                let button: u32 = if (this.mouse_buttons & 1) != 0 { 0 } else if (this.mouse_buttons & 2) != 0 { 1 } else { 2 };
+                this.ReportMouse(button + 32, x, y, false);
+            } else if this.mouse_tracking == MOUSE_MOTION {
+                this.ReportMouse(35, x, y, false);
+            }
+        } else if kind == SDL_EventType::SDL_EVENT_MOUSE_BUTTON_DOWN as i32 || kind == SDL_EventType::SDL_EVENT_MOUSE_BUTTON_UP as i32 {
+            let button = unsafe { &*(event as *SDL_Event as *SDL_MouseButtonEvent) };
+            let number = button.button as u32;
+
+            if number < 1 || number > 3 {
+                return;
+            }
+
+            let (x, y) = this.MousePosition(button.x, button.y);
+            (this.mouse_x, this.mouse_y) = (x, y);
+            let bit = 1u32 << (number - 1);
+            this.mouse_buttons = if button.down { this.mouse_buttons | bit } else { this.mouse_buttons & !bit };
+            this.ReportMouse(number - 1, x, y, !button.down);
+        } else if kind == SDL_EventType::SDL_EVENT_MOUSE_WHEEL as i32 {
+            let wheel = unsafe { &*(event as *SDL_Event as *SDL_MouseWheelEvent) };
+            let (x, y) = this.MousePosition(wheel.mouse_x, wheel.mouse_y);
+
+            if wheel.y > 0.0 {
+                this.ReportMouse(64, x, y, false);
+            } else if wheel.y < 0.0 {
+                this.ReportMouse(65, x, y, false);
+            }
+        }
+    }
+
+    pub fn Output(&mut this, value: u8) {
+        if this.output_state == 0 {
+            if value == 0x1B {
+                this.output_state = 1;
+            }
+        } else if this.output_state == 1 {
+            this.output_state = if value == b'[' { 2 } else { 0 };
+        } else if this.output_state == 2 {
+            this.output_private = value == b'?';
+            this.output_dollar = false;
+            this.output_number = 0;
+            this.output_numbers.Clear();
+
+            if this.output_private {
+                this.output_state = 3;
+            } else if value >= b'0' && value <= b'9' {
+                this.output_state = 3;
+                this.output_number = (value - b'0') as u32;
+            } else {
+                if value == b'H' {
+                    (this.cursor_row, this.cursor_column) = (1, 1);
+                }
+
+                this.output_state = 0;
+            }
+        } else if value >= b'0' && value <= b'9' {
+            this.output_number = this.output_number * 10 + (value - b'0') as u32;
+        } else if value == b';' {
+            this.output_numbers.PushBack(this.output_number);
+            this.output_number = 0;
+        } else if value == b'$' {
+            this.output_dollar = true;
+        } else {
+            this.output_numbers.PushBack(this.output_number);
+            this.output_state = 0;
+
+            if !this.output_private {
+                if value == b't' {
+                    this.AnswerWindowQuery(this.output_numbers[0]);
+                } else if value == b'H' || value == b'f' {
+                    this.MoveCursor();
+                } else if value == b'n' && this.output_numbers[0] == 6 {
+                    this.Push("\x1B[");
+                    this.PushNumber(this.cursor_row);
+                    this.Push(";");
+                    this.PushNumber(this.cursor_column);
+                    this.Push("R");
+                }
+            } else if value == b'p' && this.output_dollar {
+                this.AnswerModeQuery(this.output_numbers[0]);
+            } else if value == b'h' || value == b'l' {
+                let enable = value == b'h';
+
+                for i in 0..this.output_numbers.Length() {
+                    let mode = this.output_numbers[i];
+
+                    match mode {
+                        MOUSE_PRESS | MOUSE_DRAG | MOUSE_MOTION => { this.mouse_tracking = if enable { mode } else { 0 }; },
+                        MOUSE_SGR => { this.mouse_sgr = enable; },
+                        MOUSE_PIXELS => {
+                            this.mouse_pixels = enable;
+                            this.mouse_sgr = enable || this.mouse_sgr;
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn MoveCursor(&mut this) {
+        let row = if this.output_numbers[0] == 0 { 1 } else { this.output_numbers[0] };
+        let column = if this.output_numbers.Length() < 2 || this.output_numbers[1] == 0 { 1 } else { this.output_numbers[1] };
+        this.cursor_row = if row > SCREEN_HEIGHT / 16 { SCREEN_HEIGHT / 16 } else { row };
+        this.cursor_column = if column > SCREEN_WIDTH / 8 { SCREEN_WIDTH / 8 } else { column };
+    }
+
+    fn AnswerModeQuery(&mut this, mode: u32) {
+        let set = match mode {
+            MOUSE_PRESS | MOUSE_DRAG | MOUSE_MOTION => this.mouse_tracking == mode,
+            MOUSE_SGR => this.mouse_sgr,
+            MOUSE_PIXELS => this.mouse_pixels,
+            _ => false
+        };
+        let known = mode == MOUSE_PRESS || mode == MOUSE_DRAG || mode == MOUSE_MOTION || mode == MOUSE_SGR || mode == MOUSE_PIXELS;
+        this.Push("\x1B[?");
+        this.PushNumber(mode);
+        this.Push(if !known { ";0$y" } else if set { ";1$y" } else { ";2$y" });
+    }
+
+    fn AnswerWindowQuery(&mut this, query: u32) {
+        if query == WINDOW_PIXELS_QUERY {
+            this.Push("\x1B[4;");
+            this.PushNumber(SCREEN_HEIGHT);
+            this.Push(";");
+            this.PushNumber(SCREEN_WIDTH);
+            this.Push("t");
+        } else if query == WINDOW_CELLS_QUERY {
+            this.Push("\x1B[8;");
+            this.PushNumber(SCREEN_HEIGHT / 16);
+            this.Push(";");
+            this.PushNumber(SCREEN_WIDTH / 8);
+            this.Push("t");
+        }
+    }
+
+    pub fn Poll(&mut this) -> bool {
+        let mut event: SDL_Event = undefined;
+
+        while unsafe { SDL_PollEvent(&mut event) } {
+            let kind = event._data[0] as u32 as i32;
+
+            if kind >= SDL_EventType::SDL_EVENT_MOUSE_MOTION as i32 && kind <= SDL_EventType::SDL_EVENT_MOUSE_WHEEL as i32 {
+                unsafe { SDL_ConvertEventToRenderCoordinates(this.renderer, &mut event); }
+                this.HandleMouse(&event, kind);
+            } else if kind == SDL_EventType::SDL_EVENT_QUIT as i32 || kind == SDL_EventType::SDL_EVENT_WINDOW_CLOSE_REQUESTED as i32 {
+                return false;
+            } else if kind == SDL_EventType::SDL_EVENT_KEY_DOWN as i32 {
+                let keyboard = unsafe { &*(&event as *SDL_Event as *SDL_KeyboardEvent) };
+                let key = keyboard.key;
+                let sequence = KeyCodeSequence(key);
+
+                if key == SDLK_F11 {
+                    this.fullscreen = !this.fullscreen;
+                    unsafe { SDL_SetWindowFullscreen(this.window, this.fullscreen); }
+                } else if (keyboard.mod as u32 & SDL_KMOD_CTRL) != 0 && key >= 'a' as u32 && key <= 'z' as u32 {
+                    this.keys.PushBack((key & 0x1F) as u8);
+                } else if !sequence.Empty() {
+                    this.Push(sequence);
+                }
+            } else if kind == SDL_EventType::SDL_EVENT_TEXT_INPUT as i32 {
+                let text = unsafe { (*(&event as *SDL_Event as *SDL_TextInputEvent)).text };
+
+                if text != null {
+                    this.Push(unsafe { FromC(text) });
+                }
+            }
+        }
+
+        true
+    }
+
+    pub fn HasKey(&this) -> bool {
+        this.key_read < this.keys.Length()
+    }
+
+    pub fn NextKey(&mut this) -> u8 {
+        let key = this.keys[this.key_read];
+        this.key_read += 1;
+
+        if this.key_read == this.keys.Length() {
+            this.keys.Clear();
+            this.key_read = 0;
+        }
+
+        key
+    }
+}

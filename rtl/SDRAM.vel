@@ -25,10 +25,13 @@ module SDRAM(
     rst: in reset,
     start: in bool,
     write: in bool,
-    length: in u3,
+    length: in u6,
     address: in u21,
     data: in u32,
     dqm: in u4,
+    next_data: in u32,
+    next_dqm: in u4,
+    fetch: out bool,
     ready: out bool,
     read_valid: out bool,
     read_data: out u32,
@@ -46,13 +49,13 @@ module SDRAM(
     reg reading: bool = false;
     reg acknowledged: bool = false;
     reg delay: u3 = 0;
-    reg remaining: u3 = 0;
+    reg remaining: u6 = 0;
     reg refresh_counter: u11 = 0;
     reg refresh_pending: bool = false;
     reg active_address: u21 = 0;
     reg active_data: u32 = 0;
     reg active_dqm: u4 = 0;
-    reg active_length: u3 = 0;
+    reg active_length: u6 = 0;
     reg internal: bool = false;
     reg latency: u3 = 5;
     reg calibrated: bool = false;
@@ -69,12 +72,13 @@ module SDRAM(
     let calibration_request = !calibrated && idle && calibration_step <= 4;
     let request = if calibrated { start } else { calibration_request };
     let request_write = if calibrated { write } else { calibration_step != 4 };
-    let request_length = if calibrated { length } else { 3 as u3 };
+    let request_length = if calibrated { length } else { 3 as u6 };
     let request_address = if calibrated { address } else { CALIBRATION_ADDRESS + (calibration_step[1:0] as u21) };
     let request_data = if calibrated { data } else { pattern };
     let request_dqm = if calibrated { dqm } else { 0 as u4 };
 
     ready = idle && calibrated;
+    fetch = state == SdramState::CommandWait && remaining != 0 && !internal;
     read_valid = state == SdramState::ReadData && !internal;
     read_data = sdrc_data_r;
     sdrc_addr = active_address;
@@ -166,7 +170,7 @@ module SDRAM(
                     active_address <- request_address;
                     active_data <- request_data;
                     active_dqm <- request_dqm;
-                    active_length <- if request_write { 0 } else { request_length };
+                    active_length <- if request_write && !calibrated { 0 } else { request_length };
                     reading <- !request_write;
                     internal <- !calibrated;
                     state <- SdramState::ActivateWait;
@@ -193,6 +197,12 @@ module SDRAM(
             },
             SdramState::CommandWait => {
                 sdrc_cmd_en <- false;
+
+                if fetch {
+                    remaining <- remaining - 1;
+                    active_data <- next_data;
+                    active_dqm <- next_dqm;
+                }
 
                 if sdrc_cmd_ack {
                     state <- SdramState::Idle;

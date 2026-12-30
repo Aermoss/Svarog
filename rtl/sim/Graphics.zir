@@ -1,0 +1,118 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+const FRAMEBUFFER: u32 = 0x40700000;
+const LOAD_SOURCE: u32 = 0x40600000;
+const LOAD_TARGET: u32 = 0x40640000;
+const LOAD_WORDS: u32 = 16384;
+const VIDEO_MODE: u32 = 0xFFC8;
+const VIDEO_BASE: u32 = 0xFFC4;
+const VIDEO_FRAME: u32 = 0xFFC0;
+const VIDEO_SCROLL: u32 = 0xFFCC;
+const TEXT_SCROLL: u32 = 35;
+const TEXT: u32 = 0x8000;
+const WIDTH: u32 = 800;
+const HEIGHT: u32 = 600;
+const LOAD_FRAMES: u32 = 3;
+
+fn WriteCharacter(character: u8) {
+    while unsafe { (volatile_read(0xFFFC as *u32) & 2) != 0 } {}
+    unsafe { volatile_write(0xFFFF as *mut u8, character); }
+}
+
+fn WriteLine(mut string: *u8) {
+    while unsafe { *string != b'\0' } {
+        WriteCharacter(unsafe { *string });
+        string += 1;
+    }
+
+    WriteCharacter(b'\n');
+}
+
+fn Pattern(x: u32, y: u32) -> u32 {
+    ((x >> 5) << 11) | ((y >> 3) << 5) | ((x + y) & 31)
+}
+
+fn FlushCache() {
+    unsafe {
+        volatile asm {
+            csrwi tlbflush, 1
+        } : memory;
+    }
+}
+
+fn Frame() -> u32 {
+    unsafe { volatile_read(VIDEO_FRAME as *u32) }
+}
+
+fn Load() {
+    let start = Frame();
+
+    while Frame() - start < LOAD_FRAMES {
+        let mut source = unsafe { LOAD_SOURCE as *mut u32 };
+        let mut target = unsafe { LOAD_TARGET as *mut u32 };
+        let mut count: u32 = 0;
+
+        while count < LOAD_WORDS {
+            unsafe {
+                target[0] = source[0];
+                target[1] = source[1];
+                target[2] = source[2];
+                target[3] = source[3];
+                target[4] = source[4];
+                target[5] = source[5];
+                target[6] = source[6];
+                target[7] = source[7];
+            }
+
+            target += 8;
+            source += 8;
+            count += 8;
+        }
+    }
+}
+
+@nomangle
+fn Main() {
+    let mut row = FRAMEBUFFER;
+    let mut y: u32 = 0;
+
+    while y < HEIGHT {
+        let mut x: u32 = 0;
+
+        while x < WIDTH {
+            unsafe { volatile_write((row + x * 2) as *mut u32, Pattern(x, y) | (Pattern(x + 1, y) << 16)); }
+            x += 2;
+        }
+
+        row += WIDTH * 2;
+        y += 1;
+    }
+
+    unsafe {
+        volatile_write(TEXT as *mut u32, 0x0F41);
+        volatile_write((TEXT + 3500 * 4) as *mut u32, 0x0F42);
+        volatile_write((TEXT + 3499 * 4) as *mut u32, 0x0F43);
+        volatile_write(VIDEO_SCROLL as *mut u32, TEXT_SCROLL);
+    }
+    FlushCache();
+    unsafe {
+        volatile_write(VIDEO_BASE as *mut u32, FRAMEBUFFER);
+        volatile_write(VIDEO_MODE as *mut u32, 3);
+    }
+    Load();
+    WriteLine("GRAPHICS READY");
+}

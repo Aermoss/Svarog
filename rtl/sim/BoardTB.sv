@@ -122,8 +122,8 @@ module BoardTB;
     int halted_cycles = 0;
     int framing_errors = 0;
 
-    localparam int SCREEN_WIDTH = 640;
-    localparam int SCREEN_HEIGHT = 480;
+    localparam int SCREEN_WIDTH = 800;
+    localparam int SCREEN_HEIGHT = 600;
 
     string screen_path = "";
     logic [23:0] screen [0:SCREEN_WIDTH * SCREEN_HEIGHT - 1];
@@ -132,7 +132,7 @@ module BoardTB;
     int screen_frames = 0;
     int screen_errors = 0;
     logic screen_line = 1'b0;
-    logic screen_vsync = 1'b1;
+    logic screen_vsync = 1'b0;
     logic screen_synced = 1'b0;
     string screen_problem = "";
 
@@ -142,12 +142,22 @@ module BoardTB;
     int light_colors = 0;
     int light_errors = 0;
     logic [23:0] light_value = 24'd0;
+    int video_fetches = 0;
+    int video_late_fetches = 0;
+
+    always @(posedge dut.sys_clk) begin
+        if (dut.video0.fetch_sync1 != dut.video0.fetch_seen) begin
+            if (dut.video0.dma_active) video_late_fetches++;
+            if (dut.video0.mode[0]) video_fetches++;
+        end
+    end
 
     task automatic Finish(input string reason);
         $display("\n%s cycles=%0d instret=%0d time_us=%0.1f", reason, cycles, `CORE.instret_counter, $realtime / 1000.0);
         if (pending.len() > 0) $write("%s", pending);
         if (framing_errors != 0) $display("UART: %0d framing errors", framing_errors);
         if (screen_path.len() > 0) $display("SCREEN: %0d frames, %0d bad lines or frames%s, the last frame is in %s", screen_frames, screen_errors, screen_problem, screen_path);
+        if (video_fetches != 0) $display("VIDEO: %0d line fetches, %0d still running when the next one started", video_fetches, video_late_fetches);
         if (light_colors != 0 || light_errors != 0) $display("WS2812: %0d colors, %0d pulses out of spec", light_colors, light_errors);
         sdram.Report();
         flash.Report();
@@ -340,7 +350,7 @@ module BoardTB;
                 screen_y++;
             end
 
-            if (screen_vsync && !control[1]) begin
+            if (!screen_vsync && control[1]) begin
                 if (screen_synced && screen_y == SCREEN_HEIGHT) SaveScreen();
                 else if (screen_synced) ScreenProblem($sformatf("a frame of %0d lines", screen_y));
                 screen_synced = 1'b1;

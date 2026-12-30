@@ -14,9 +14,7 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/opt" : *]
-
-enum Mnemonic: u8 {
+pub enum Mnemonic: u8 {
     Li, La, Mv, Not, Neg, Seqz, Snez, Sltz, Sgtz,
     Beqz, Bnez, Blez, Bgez, Bltz, Bgtz, Bgt, Ble, Bgtu, Bleu,
     Nop, Lb, Lbu, Lh, Lhu, Lw, Lui, Auipc, Sb, Sh, Sw,
@@ -30,11 +28,9 @@ enum Mnemonic: u8 {
     Csrr, Csrw, Csrs, Csrc, Csrwi, Csrsi, Csrci, Rdcycle, Rdtime, Rdinstret,
     Ecall, Ebreak, Eret, Wfi,
     LrW, ScW, AmoswapW, AmoaddW, AmoxorW, AmoandW, AmoorW, AmominW, AmomaxW, AmominuW, AmomaxuW, Fence, FenceI,
-    Hlt
-}
+    Hlt;
 
-extend Mnemonic {
-    pub fn Name(this) -> *i8 {
+    pub fn Name(this) -> &str {
         match this {
             Mnemonic::Li => "li",
             Mnemonic::La => "la",
@@ -149,7 +145,7 @@ extend Mnemonic {
         this as u8 >= Mnemonic::LrW as u8 && this as u8 <= Mnemonic::AmomaxuW as u8
     }
 
-    pub fn Signature(this) -> *i8 {
+    pub fn Signature(this) -> &str {
         match this {
             Mnemonic::Li | Mnemonic::La => "RE",
             Mnemonic::Mv | Mnemonic::Not | Mnemonic::Neg | Mnemonic::Seqz | Mnemonic::Snez | Mnemonic::Sltz | Mnemonic::Sgtz => "RR",
@@ -181,32 +177,30 @@ fn FindMnemonic(name: &String) -> Option<Mnemonic> {
     let mut mnemonic = Mnemonic::Li;
 
     loop {
-        if name == mnemonic.Name() { return Option<Mnemonic>::Some(mnemonic); }
+        if name == mnemonic.Name() { return Some(mnemonic); }
         if mnemonic == Mnemonic::Hlt { break; }
-        mnemonic = (mnemonic as u8 + 1) as Mnemonic;
+        unsafe { mnemonic = (mnemonic as u8 + 1) as Mnemonic; }
     }
 
-    Option<Mnemonic>::None
+    None
 }
 
-fn StringToMnemonic(name: &String) -> Option<Mnemonic> {
+pub fn StringToMnemonic(name: &String) -> Option<Mnemonic> {
     let found = FindMnemonic(name);
     if found.IsSome() { return found; }
     let suffix = if name.EndsWith(".aqrl") { 5usize } else if name.EndsWith(".aq") || name.EndsWith(".rl") { 3usize } else { 0usize };
-    if suffix == 0 { return Option<Mnemonic>::None; }
+    if suffix == 0 { return None; }
 
     match FindMnemonic(name.SubString(0, name.Length() - suffix)) {
-        Option<Mnemonic>::Some(mnemonic) => if mnemonic.IsAtomic() { Option<Mnemonic>::Some(mnemonic) } else { Option<Mnemonic>::None },
-        Option<Mnemonic>::None => Option<Mnemonic>::None
+        Some(mnemonic) => if mnemonic.IsAtomic() { Some(mnemonic) } else { None },
+        None => None
     }
 }
 
-enum Directive: u8 {
-    Text, Data, Byte, Half, Word, String, Align, Space, Global, Extern
-}
+pub enum Directive: u8 {
+    Text, Data, Byte, Half, Word, String, Align, Space, Global, Extern;
 
-extend Directive {
-    pub fn Name(this) -> *i8 {
+    pub fn Name(this) -> &str {
         match this {
             Directive::Text => ".text",
             Directive::Data => ".data",
@@ -226,40 +220,36 @@ extend Directive {
     }
 }
 
-fn StringToDirective(name: &String) -> Option<Directive> {
+pub fn StringToDirective(name: &String) -> Option<Directive> {
     let mut directive = Directive::Text;
 
     loop {
-        if name == directive.Name() { return Option<Directive>::Some(directive); }
+        if name == directive.Name() { return Some(directive); }
         if directive == Directive::Extern { break; }
-        directive = (directive as u8 + 1) as Directive;
+        unsafe { directive = (directive as u8 + 1) as Directive; }
     }
 
-    Option<Directive>::None
+    None
 }
 
-fn ParseRegister(value: &String) -> Option<u32> {
-    if value == "zero" { return Option<u32>::Some(0); }
-    if value == "ra" { return Option<u32>::Some(1); }
-    if value == "sp" { return Option<u32>::Some(2); }
-    if value == "gp" { return Option<u32>::Some(3); }
-    if value == "tp" { return Option<u32>::Some(4); }
-    if value == "fp" { return Option<u32>::Some(5); }
-    if value.Length() < 2 { return Option<u32>::None; }
+pub fn ParseRegister(value: &String) -> Option<u32> {
+    if value == "zero" { return Some(0); }
+    if value == "ra" { return Some(1); }
+    if value == "sp" { return Some(2); }
+    if value == "gp" { return Some(3); }
+    if value == "tp" { return Some(4); }
+    if value == "fp" { return Some(5); }
+    if value.Length() < 2 { return None; }
 
     let prefix = value[0];
     let (mut base, mut limit): (u32, u32) = (0, 0);
 
-    if prefix == 'x' {
-        (base, limit) = (0, 31);
-    } else if prefix == 's' {
-        (base, limit) = (5, 11);
-    } else if prefix == 't' {
-        (base, limit) = (17, 6);
-    } else if prefix == 'a' {
-        (base, limit) = (24, 7);
-    } else {
-        return Option<u32>::None;
+    match prefix {
+        b'x' => { (base, limit) = (0, 31); },
+        b's' => { (base, limit) = (5, 11); },
+        b't' => { (base, limit) = (17, 6); },
+        b'a' => { (base, limit) = (24, 7); },
+        _ => { return None; }
     }
 
     let mut number: u32 = 0;
@@ -267,16 +257,16 @@ fn ParseRegister(value: &String) -> Option<u32> {
     for i in 1..value.Length() {
         let character = value[i];
 
-        if character < '0' || character > '9' {
-            return Option<u32>::None;
+        if !character.IsAsciiDigit() {
+            return None;
         }
 
-        number = number * 10 + (character - '0') as u32;
+        number = number * 10 + (character - b'0') as u32;
 
         if number > limit {
-            return Option<u32>::None;
+            return None;
         }
     }
 
-    Option<u32>::Some(base + number)
+    Some(base + number)
 }

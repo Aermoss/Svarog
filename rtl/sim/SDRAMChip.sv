@@ -163,13 +163,16 @@ module SDRAMChip (
     endtask
 
     initial begin
+        logic [31:0] fill;
+        fill = 32'd0;
         void'($value$plusargs("sdram_tac=%f", access_time));
         void'($value$plusargs("sdram_toh=%f", hold_time));
         void'($value$plusargs("sdram_delay=%f", path_delay));
+        void'($value$plusargs("sdram_fill=%h", fill));
         if ($value$plusargs("sdram_log_from_us=%f", log_from)) log_from = log_from * 1000.0;
         if ($value$plusargs("sdram_log_to_us=%f", log_to)) log_to = log_to * 1000.0;
 
-        for (int i = 0; i < WORDS; i++) cells[i] = 32'd0;
+        for (int i = 0; i < WORDS; i++) cells[i] = fill;
 
         for (int i = 0; i < 4; i++) begin
             open[i] = 1'b0;

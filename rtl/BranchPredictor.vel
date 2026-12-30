@@ -62,8 +62,11 @@ module BranchPredictor(
     let fetch_tag = cat(fetch_pc[31:30], fetch_pc[17:8]);
     let update_tag = cat(update_pc[31:30], update_pc[17:8]);
     let fetch_kind = kinds[fetch_index];
-    let return_peek = return_top - (return_offset as u3);
-    let return_target = if bypass_near { near_address[31:2] } else if bypass_far { far_address[31:2] } else { returns[return_peek] };
+    let return0 = returns[return_top];
+    let return1 = returns[return_top - 1];
+    let return2 = returns[return_top - 2];
+    let return_stack = if return_offset == 0 { return0 } else if return_offset == 1 { return1 } else { return2 };
+    let return_target = if bypass_near { near_address[31:2] } else if bypass_far { far_address[31:2] } else { return_stack };
     let commit_push = update && update_call;
     let commit_pop = update && update_return;
     let committed_next = if commit_push { committed_top + 1 } else if commit_pop { committed_top - 1 } else { committed_top };

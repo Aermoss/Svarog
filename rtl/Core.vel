@@ -131,7 +131,6 @@ module Core(
     reg x_reg2: u32 = 0;
     reg x_fwd_m1: u3 = 0;
     reg x_fwd_m2: u3 = 0;
-    reg x_fwd_w: u3 = 0;
     reg x_keep: u3 = 0;
     reg x_offset: u32 = 0;
     reg x_wait: u2 = 0;
@@ -171,7 +170,6 @@ module Core(
     reg x_pred_target: u32 = 0;
     reg x_pred_hit: bool = false;
     reg x_pred_counter: u2 = 0;
-    reg x_target_match: bool = false;
     reg x_fault: u3 = 0;
 
     reg alu_active: bool = false;
@@ -246,6 +244,11 @@ module Core(
     reg m2_started: bool = false;
     reg m2_system: bool = false;
     reg m2_stores: bool = false;
+    reg m2_amo: bool = false;
+    reg amo_ready: bool = false;
+    reg amo_sum: u32 = 0;
+    reg amo_less_signed: bool = false;
+    reg amo_less_unsigned: bool = false;
 
     reg w_valid: bool = false;
     reg w_retired: bool = false;
@@ -274,6 +277,7 @@ module Core(
 
     reg reservation_valid: bool = false;
     reg reservation_address: u32 = 0;
+    reg m2_sc_match: bool = false;
 
     wire csr_read: u32;
     wire csr_write: u32;
@@ -282,7 +286,7 @@ module Core(
     let hold_x = x_valid && (x_wait != 0 || (x_multicycle && !(alu_active && muldiv.ready)));
     let m2_go = m2_valid && !late_valid;
     let m2_wfi = m2_opcode == Opcode::Wfi;
-    let hold_m2 = m2_go && (m2_wait || (m2_wfi && wfi_block) || (CORE_COUNT > 1 && m2_opcode == Opcode::Fence && !drained));
+    let hold_m2 = m2_go && (m2_wait || (m2_wfi && wfi_block) || (m2_amo && !amo_ready) || (CORE_COUNT > 1 && m2_opcode == Opcode::Fence && !drained));
     let d_advance = !hold_x && !hold_m2;
 
     let f1_current = if redirect_valid { redirect_pc } else { f1_pc };
@@ -340,9 +344,9 @@ module Core(
     let d_reg2 = if w_valid && w_rd != 0 && w_rd == d_rs2 { w_value } else { regs[d_rs2] };
     let d_jump = d_valid && !d_miss && !d_pred_taken && decode.direct;
 
-    let x_reg0_fwd = (m1_result & rep(32, x_fwd_m1[0])) | (m2_result & rep(32, x_fwd_m2[0])) | (w_value & rep(32, x_fwd_w[0])) | (x_reg0 & rep(32, x_keep[0]));
-    let x_reg1_fwd = (m1_result & rep(32, x_fwd_m1[1])) | (m2_result & rep(32, x_fwd_m2[1])) | (w_value & rep(32, x_fwd_w[1])) | (x_reg1 & rep(32, x_keep[1]));
-    let x_reg2_fwd = (m1_result & rep(32, x_fwd_m1[2])) | (m2_result & rep(32, x_fwd_m2[2])) | (w_value & rep(32, x_fwd_w[2])) | (x_reg2 & rep(32, x_keep[2]));
+    let x_reg0_fwd = (m1_result & rep(32, x_fwd_m1[0])) | (m2_result & rep(32, x_fwd_m2[0])) | (x_reg0 & rep(32, x_keep[0]));
+    let x_reg1_fwd = (m1_result & rep(32, x_fwd_m1[1])) | (m2_result & rep(32, x_fwd_m2[1])) | (x_reg1 & rep(32, x_keep[1]));
+    let x_reg2_fwd = (m1_result & rep(32, x_fwd_m1[2])) | (m2_result & rep(32, x_fwd_m2[2])) | (x_reg2 & rep(32, x_keep[2]));
     let alu_left = x_reg1_fwd;
     let alu_right = x_reg2_fwd;
     let alu_start = x_valid && x_multicycle && !alu_active && x_wait == 0;
@@ -369,7 +373,7 @@ module Core(
     let x_store_value = if x_opcode == Opcode::Sc || x_opcode == Opcode::Amo { x_reg2_fwd } else { x_reg0_fwd };
 
     let m1_taken = m1_always || (m1_eq && m1_equal) || (m1_ne && !m1_equal) || (m1_lt && m1_less) || (m1_ge && !m1_less);
-    let x_match = if x_jump_reg0 { x_reg0_fwd == x_pred_target } else if x_jump_reg1 { x_reg1_fwd == x_pred_target } else { x_target_match };
+    let x_match = if x_jump_reg0 { x_reg0_fwd == x_pred_target } else if x_jump_reg1 { x_reg1_fwd == x_pred_target } else { x_target == x_pred_target };
     let m1_mispredict = m1_valid && m1_branch && (if m1_pred_taken { !(m1_taken && m1_match) } else { m1_taken });
     let m1_user_fault = user_mode && m1_address[31:30] != 3;
     let m1_memory = m1_memory_load || m1_memory_store || m1_atomic;
@@ -389,12 +393,12 @@ module Core(
     let m2_sc = m2_opcode == Opcode::Sc;
     let m2_redirect = take_interrupt || take_exception || (commit && m2_system);
     let m2_redirect_pc = if take_interrupt || take_exception || m2_ecall { csr_vector } else if m2_eret { csr_epc } else { m2_next };
-    let sc_success = reservation_valid && reservation_address[31:2] == m2_address[31:2];
+    let sc_success = reservation_valid && m2_sc_match;
     let m2_cached_region = m2_address[30];
     let store_byte = m2_store_value[7:0];
     let store_half = m2_store_value[15:0];
     let m2_store_mask: u4 = if m2_size == 0 { (1 as u4) << m2_address[1:0] } else if m2_size == 1 { (3 as u4) << cat(m2_address[1], false) } else { 0xF };
-    let m2_store_data: u32 = if m2_size == 0 { rep(4, store_byte) } else if m2_size == 1 { rep(2, store_half) } else if m2_opcode == Opcode::Amo { atomic_value } else { m2_store_value };
+    let m2_store_data: u32 = if m2_size == 0 { rep(4, store_byte) } else if m2_size == 1 { rep(2, store_half) } else if m2_amo { atomic_value } else { m2_store_value };
     let m2_store_now = m2_done && (m2_stores && (!m2_sc || sc_success));
     let instret_now = instret_counter + (w_retired as u32);
     let commit_value: u32 = if m2_csr_op { if m2_csr_instret { instret_now } else { m2_csr_value } } else if m2_sc { (!sc_success) as u32 } else { m2_result };
@@ -463,14 +467,14 @@ module Core(
         atomic_value = m2_store_value;
 
         match m2_instruction[6:3] {
-            1 => atomic_value = m2_result + m2_store_value,
+            1 => atomic_value = amo_sum,
             2 => atomic_value = m2_result ^ m2_store_value,
             3 => atomic_value = m2_result & m2_store_value,
             4 => atomic_value = m2_result | m2_store_value,
-            5 => atomic_value = if (m2_result as i32) < (m2_store_value as i32) { m2_result } else { m2_store_value },
-            6 => atomic_value = if (m2_result as i32) > (m2_store_value as i32) { m2_result } else { m2_store_value },
-            7 => atomic_value = if m2_result < m2_store_value { m2_result } else { m2_store_value },
-            8 => atomic_value = if m2_result > m2_store_value { m2_result } else { m2_store_value },
+            5 => atomic_value = if amo_less_signed { m2_result } else { m2_store_value },
+            6 => atomic_value = if amo_less_signed { m2_store_value } else { m2_result },
+            7 => atomic_value = if amo_less_unsigned { m2_result } else { m2_store_value },
+            8 => atomic_value = if amo_less_unsigned { m2_store_value } else { m2_result },
             _ => {}
         }
     }
@@ -543,13 +547,12 @@ module Core(
             x_writes <- decode.writes;
             x_load <- decode.load;
             x_late <- decode.late;
-            x_reg0 <- d_reg0;
-            x_reg1 <- d_reg1;
-            x_reg2 <- if decode.use_imm { decode.imm } else { d_reg2 };
+            x_reg0 <- if d_fwd_w[0] { commit_value } else { d_reg0 };
+            x_reg1 <- if d_fwd_w[1] { commit_value } else { d_reg1 };
+            x_reg2 <- if decode.use_imm { decode.imm } else if d_fwd_w[2] { commit_value } else { d_reg2 };
             x_fwd_m1 <- d_fwd_m1;
             x_fwd_m2 <- d_fwd_m2;
-            x_fwd_w <- d_fwd_w;
-            x_keep <- !(d_fwd_m1 | d_fwd_m2 | d_fwd_w);
+            x_keep <- !(d_fwd_m1 | d_fwd_m2);
             x_offset <- decode.offset;
             x_wait <- if d_wait_two { 2 } else if d_wait_one { 1 } else { 0 };
             x_muldiv <- decode.muldiv;
@@ -588,7 +591,6 @@ module Core(
             x_pred_target <- if d_jump { decode.target } else { d_pred_target };
             x_pred_hit <- d_pred_hit;
             x_pred_counter <- d_pred_counter;
-            x_target_match <- d_jump || decode.target == d_pred_target;
             x_fault <- decode.fault;
 
             if d_jump {
@@ -609,14 +611,13 @@ module Core(
                 d_valid <- false;
             }
         } else if !hold_m2 {
-            if x_fwd_w[0] { x_reg0 <- w_value; }
-            if x_fwd_w[1] { x_reg1 <- w_value; }
-            if x_fwd_w[2] { x_reg2 <- w_value; }
+            if x_fwd_m2[0] { x_reg0 <- commit_value; }
+            if x_fwd_m2[1] { x_reg1 <- commit_value; }
+            if x_fwd_m2[2] { x_reg2 <- commit_value; }
 
-            x_fwd_w <- x_fwd_m2;
             x_fwd_m2 <- x_fwd_m1;
             x_fwd_m1 <- 0;
-            x_keep <- x_keep | x_fwd_w;
+            x_keep <- x_keep | x_fwd_m2;
 
             if x_wait != 0 {
                 x_wait <- x_wait - 1;
@@ -703,6 +704,7 @@ module Core(
             m2_writes <- m1_writes;
             m2_result <- if m1_is_load { m1_load_data } else { m1_result };
             m2_address <- m1_address;
+            m2_sc_match <- if m2_done && m2_opcode == Opcode::Lr { m2_address[31:2] == m1_address[31:2] } else { reservation_address[31:2] == m1_address[31:2] };
             m2_store_value <- m1_store_value;
             m2_size <- m1_size_reg;
             m2_csr_source <- if m1_csr_immediate { m1_instruction[20:16] as u32 } else { m1_result };
@@ -715,12 +717,18 @@ module Core(
             m2_started <- false;
             m2_system <- m1_system;
             m2_stores <- m1_memory_store || m1_opcode == Opcode::Sc || m1_opcode == Opcode::Amo;
+            m2_amo <- m1_opcode == Opcode::Amo;
+            amo_ready <- false;
 
             for c in 0..11 {
                 m2_csr_target[c] <- m1_csr_writes && m1_csr == c;
             }
         } else {
             m2_started <- true;
+            amo_ready <- true;
+            amo_sum <- m2_result + m2_store_value;
+            amo_less_signed <- (m2_result as i32) < (m2_store_value as i32);
+            amo_less_unsigned <- m2_result < m2_store_value;
         }
 
         w_valid <- m2_done && m2_writes;

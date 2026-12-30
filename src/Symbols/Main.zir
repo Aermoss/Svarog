@@ -14,8 +14,16 @@
  * limitations under the License.
  */
 
-#[include "std/io", "std/str", "std/vec", "std/file", "src/Common/File.zir",
-    "src/Common/Object.zir", "src/Common/Archive.zir", "src/Common/Symbol.zir", "src/Common/Logger.zir" : *]
+use std::file::{FileExists, FileMode};
+use std::io::{Write, WriteLine};
+use std::path::Path;
+use std::sys::HostUnsigned;
+use src::Common::Archive::{ARCHIVE_MAGIC, Archive};
+use src::Common::File::_File;
+use src::Common::Logger::{LogSeverity, Logger};
+use src::Common::Object::{OBJECT_MAGIC, Object};
+use src::Common::Section::SectionType;
+use src::Common::Symbol::BindingType;
 
 fn PrintVersion(executable: String) {
     WriteLine("Unversioned build of " + executable + ".");
@@ -32,20 +40,20 @@ fn PrintUsage(executable: String) {
     WriteLine("  -h, --help               Display this help message");
 }
 
-fn Main(args: &mut Vector<String>) -> i32 {
-    let (_, executable) = SplitPath(args[0]);
-    let mut logger = Logger(executable);
+fn Main(args: Vector<String>) -> i32 {
+    let executable = Path(&args[0]).FileName();
+    let mut _logger = Logger(&executable);
 
     if args.Length() < 2 {
         PrintUsage(executable);
         return 1;
     }
 
-    let mut inputs: Vector<String>;
+    let mut inputs = Vector<String>();
     let mut i: usize = 1;
 
     while i < args.Length() {
-        let arg = args[i];
+        let arg = args[i].Copy();
 
         if arg == "--help" || arg == "-h" {
             PrintUsage(executable);
@@ -53,7 +61,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
         } else if arg == "--version" {
             PrintVersion(executable);
             return 0;
-        } else if FileExists(arg) {
+        } else if FileExists(&arg) {
             inputs.PushBack(arg);
         } else {
             Logger::Log("Cannot find '" + arg + "'.", LogSeverity::Error);
@@ -66,7 +74,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
         return 1;
     }
 
-    let mut objects: Vector<Object>;
+    let mut objects = Vector<Object>();
 
     for input in inputs {
         let mut file = _File(input);
@@ -79,9 +87,9 @@ fn Main(args: &mut Vector<String>) -> i32 {
         let magic = file.ReadWord();
 
         if magic == OBJECT_MAGIC {
-            objects.PushBack(Object::Read(file));
+            objects.PushBack(Object::Read(&mut file));
         } else if magic == ARCHIVE_MAGIC {
-            objects += Archive::Read(file).objects;
+            objects += Archive::Read(&mut file).objects;
         } else {
             Logger::Log("Invalid input file '" + input + "'.", LogSeverity::Error);
             return 1;
@@ -115,10 +123,10 @@ fn Main(args: &mut Vector<String>) -> i32 {
             WriteLine(address + ' ' + character + ' ' + symbol.name);
         }
 
-        let mut referenced: Vector<String>;
+        let mut referenced = Vector<String>();
 
         for relocation in object.relocations {
-            if !referenced.Contains(relocation.symbol) {
+            if !referenced.Contains(&relocation.symbol) {
                 let mut found = false;
 
                 for symbol in object.symbols {
@@ -130,7 +138,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
 
                 if !found {
                     WriteLine("         U " + relocation.symbol);
-                    referenced.PushBack(relocation.symbol);
+                    referenced.PushBack(relocation.symbol.Copy());
                 }
             }
         }

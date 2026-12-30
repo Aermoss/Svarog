@@ -14,8 +14,11 @@
  * limitations under the License.
  */
 
-#[include "std/io", "std/str", "std/vec", "std/file",
-    "src/Common/File.zir", "src/Common/Logger.zir" : *]
+use std::file::{FileExists, FileMode};
+use std::io::{Write, WriteLine};
+use std::path::Path;
+use src::Common::File::_File;
+use src::Common::Logger::{LogSeverity, Logger};
 
 fn PrintVersion(executable: String) {
     WriteLine("Unversioned build of " + executable + ".");
@@ -32,20 +35,20 @@ fn PrintUsage(executable: String) {
     WriteLine("  -h, --help               Display this help message");
 }
 
-fn Main(args: &mut Vector<String>) -> i32 {
-    let (_, executable) = SplitPath(args[0]);
-    let mut logger = Logger(executable);
+fn Main(args: Vector<String>) -> i32 {
+    let executable = Path(&args[0]).FileName();
+    let mut _logger = Logger(&executable);
 
     if args.Length() < 2 {
         PrintUsage(executable);
         return 1;
     }
 
-    let mut inputs: Vector<String>;
+    let mut inputs = Vector<String>();
     let mut i: usize = 1;
 
     while i < args.Length() {
-        let arg = args[i];
+        let arg = args[i].Copy();
 
         if arg == "--help" || arg == "-h" {
             PrintUsage(executable);
@@ -53,7 +56,7 @@ fn Main(args: &mut Vector<String>) -> i32 {
         } else if arg == "--version" {
             PrintVersion(executable);
             return 0;
-        } else if FileExists(arg) {
+        } else if FileExists(&arg) {
             inputs.PushBack(arg);
         } else {
             Logger::Log("Cannot find '" + arg + "'.", LogSeverity::Error);
@@ -89,23 +92,21 @@ fn Main(args: &mut Vector<String>) -> i32 {
         let mut result = String();
 
         loop {
-            let mut byte: u8 = 0;
-
-            if !file.ReadBytes(&mut byte, 1) {
-                break;
-            }
+            let mut bytes = [0u8; 1];
+            if !file.ReadBytes(&mut bytes) { break; }
+            let byte = bytes[0];
 
             if byte >= 32 && byte <= 126 {
-                result += byte as i8;
+                result += byte as char;
             } else {
                 if result.Length() >= 4 {
-                    WriteLine(result);
+                    WriteLine(&result);
                 } result = "";
             }
         }
 
         if result.Length() >= 4 {
-            WriteLine(result);
+            WriteLine(&result);
         }
     }
 

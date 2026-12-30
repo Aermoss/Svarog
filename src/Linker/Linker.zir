@@ -14,43 +14,50 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "src/Common/Object.zir", "src/Common/Archive.zir", "src/Common/Binary.zir", "src/Common/Logger.zir",
-    "src/Common/Instruction.zir", "src/Common/Section.zir", "src/Common/Symbol.zir", "src/Common/Relocation.zir",
-    "src/Common/NameIndex.zir" : *]
+use std::sys::HostUnsigned;
+use src::Common::Archive::Archive;
+use src::Common::Binary::Binary;
+use src::Common::Instruction::{IMM11_MASK, IMM16_MASK, IMM21_MASK, IMM26_MASK};
+use src::Common::Logger::{LogSeverity, Logger};
+use src::Common::NameIndex::NameIndex;
+use src::Common::Object::Object;
+use src::Common::Relocation::RelocationType;
+use src::Common::Section::SECTION_COUNT;
+use src::Common::Symbol::BindingType;
 
-class Linker {
-    pub objects: Vector<Object>,
-    pub archives: Vector<Archive>,
-    symbol_names: NameIndex,
-    symbol_addresses: Vector<u32>,
-    sections: Vector<Vector<u32>>,
-    section_bases: Vector<u32>,
+pub class Linker {
+    pub objects = Vector<Object>(),
+    pub archives = Vector<Archive>(),
+    symbol_names = NameIndex(),
+    symbol_addresses = Vector<u32>(),
+    sections = Vector<Vector<u32>>(),
+    section_bases = Vector<u32>(),
     pub origin: u32 = 0;
  
     pub fn Link(&mut this) -> Binary {
         loop {
-            let mut defined_symbols: NameIndex;
+            let mut defined_symbols = NameIndex();
 
             for object in this.objects {
                 for symbol in object.symbols {
                     if symbol.binding == BindingType::Global {
-                        defined_symbols.Insert(symbol.name);
+                        defined_symbols.Insert(&symbol.name);
                     }
                 }
             }
 
-            let mut required_symbols: NameIndex;
+            let mut required_symbols = NameIndex();
 
             for object in this.objects {
-                let mut object_symbols: NameIndex;
+                let mut object_symbols = NameIndex();
 
                 for symbol in object.symbols {
-                    object_symbols.Insert(symbol.name);
+                    object_symbols.Insert(&symbol.name);
                 }
 
                 for relocation in object.relocations {
-                    if !object_symbols.Contains(relocation.symbol) && !defined_symbols.Contains(relocation.symbol) {
-                        required_symbols.Insert(relocation.symbol);
+                    if !object_symbols.Contains(&relocation.symbol) && !defined_symbols.Contains(&relocation.symbol) {
+                        required_symbols.Insert(&relocation.symbol);
                     }
                 }
             }
@@ -58,27 +65,27 @@ class Linker {
             let mut changed = false;
 
             for archive in this.archives {
-                let mut objects: Vector<Object>;
+                let mut objects = Vector<Object>();
 
                 for object in archive.objects {
                     let mut provides = false;
 
                     for symbol in object.symbols {
-                        if symbol.binding == BindingType::Global && required_symbols.Contains(symbol.name) {
+                        if symbol.binding == BindingType::Global && required_symbols.Contains(&symbol.name) {
                             provides = true;
                             break;
                         }
                     }
 
                     if !provides {
-                        objects.PushBack(object);
+                        objects.PushBack(object.Copy());
                     } else {
-                        this.objects.PushBack(object);
+                        this.objects.PushBack(object.Copy());
                         changed = true;
                     }
                 }
 
-                archive.objects.Swap(objects);
+                archive.objects.Swap(&mut objects);
             }
 
             if !changed {
@@ -117,18 +124,18 @@ class Linker {
         }
 
         for i in 0..this.objects.Length() {
-            let object = this.objects[i];
+            let object = this.objects[i].Copy();
 
             for symbol in object.symbols {
                 let address = object.section_bases[symbol.section as usize] + symbol.offset;
-                let mut name = symbol.name;
+                let mut name = symbol.name.Copy();
 
                 match symbol.binding {
                     BindingType::Local => {
                         name = String::FromInteger(i as HostUnsigned) + ":" + name;
                     },
                     BindingType::Global => {
-                        if this.symbol_names.Contains(name) {
+                        if this.symbol_names.Contains(&name) {
                             Logger::Log("Duplicate global symbol definition '" + name + "'.", LogSeverity::Error);
                             return result;
                         }
@@ -137,20 +144,20 @@ class Linker {
 
                 let count = this.symbol_names.Length();
 
-                if this.symbol_names.Insert(name) == count {
+                if this.symbol_names.Insert(&name) == count {
                     this.symbol_addresses.PushBack(address);
                 }
             }
         }
 
         for i in 0..this.objects.Length() {
-            let object = this.objects[i];
+            let object = this.objects[i].Copy();
 
             for relocation in object.relocations {
                 let mut symbol_index = this.symbol_names.Find(String::FromInteger(i as HostUnsigned) + ":" + relocation.symbol);
 
                 if symbol_index.IsNone() {
-                    symbol_index = this.symbol_names.Find(relocation.symbol);
+                    symbol_index = this.symbol_names.Find(&relocation.symbol);
                 }
  
                 if symbol_index.IsNone() {
@@ -209,8 +216,8 @@ class Linker {
             entry_index = this.symbol_names.Find("__z4Main".ToString());
         }
 
-        if entry_index.IsSome() {
-            result.entry = this.symbol_addresses[entry_index.Unwrap()] - this.origin;
+        if let Some(index) = entry_index {
+            result.entry = this.symbol_addresses[index] - this.origin;
         }
 
         this.symbol_names.Clear();

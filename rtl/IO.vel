@@ -28,12 +28,19 @@ const IO_WS2812: u32 = 0xFFE0;
 const IO_TIMER_COMPARE: u32 = 0xFFDC;
 const IO_VIDEO_CURSOR: u32 = 0xFFD0;
 const IO_VIDEO_SCROLL: u32 = 0xFFCC;
+const IO_VIDEO_MODE: u32 = 0xFFC8;
+const IO_VIDEO_BASE: u32 = 0xFFC4;
+const IO_VIDEO_FRAME: u32 = 0xFFC0;
 const IO_SPI_DATA: u32 = 0xFFB8;
 const IO_SPI_CONTROL: u32 = 0xFFB4;
 const IO_SPI_DIVISOR: u32 = 0xFFB0;
 const IO_IPI_SEND: u32 = 0xFFA8;
 const IO_IPI_CLEAR: u32 = 0xFFA4;
 const IO_CORE_START: u32 = 0xFFA0;
+const IO_BLIT_SIZE: u32 = 0xFF7C;
+const IO_BLIT_STRIDE: u32 = 0xFF78;
+const IO_BLIT_TARGET: u32 = 0xFF74;
+const IO_BLIT_SOURCE: u32 = 0xFF70;
 const TICK_MAX: u17 = 80999;
 
 module IO(
@@ -48,6 +55,8 @@ module IO(
 
     access: in bool,
     address: in u32,
+    page: in bool,
+    text: in bool,
     write_enable: in u4,
     write_data: in u32,
     instret: in [u32; CORE_COUNT],
@@ -73,7 +82,17 @@ module IO(
     video_address: out u12,
     video_data: out u16,
     video_cursor: out reg u16 = 0,
-    video_scroll: out reg u5 = 0
+    video_scroll: out reg u6 = 0,
+    video_mode: out reg u2 = 2,
+    video_base: out reg u21 = 0,
+    video_frame: in u32,
+    blit_start: out reg bool = false,
+    blit_source: out reg u21 = 0,
+    blit_target: out reg u21 = 0,
+    blit_stride: out reg u10 = 0,
+    blit_width: out reg u9 = 0,
+    blit_height: out reg u10 = 0,
+    blit_busy: in bool
 ) {
     reg tick: u17 = 0;
 
@@ -90,33 +109,34 @@ module IO(
 
     let io_write = access && write_enable != 0;
     let io_read = access && write_enable == 0;
-    let spinlock = address[31:5] == 0x7FC && address[1:0] == 0;
+    let offset = address[7:0];
+    let spinlock = page && address[7:5] == 4 && address[1:0] == 0;
     let lane_byte = if write_enable[3] { write_data[31:24] } else if write_enable[2] { write_data[23:16] } else if write_enable[1] { write_data[15:8] } else { write_data[7:0] };
-    let console_write = address == IO_UART_DATA && io_write;
+    let console_write = page && offset == (IO_UART_DATA as u8) && io_write;
     let console_byte = lane_byte;
 
     let uart = UART {
         fast,
         write: console_write,
         write_data: lane_byte,
-        read: address == IO_UART_DATA && io_read,
-        divisor_write: address == IO_UART_DIVISOR && io_write,
+        read: page && offset == (IO_UART_DATA as u8) && io_read,
+        divisor_write: page && offset == (IO_UART_DIVISOR as u8) && io_write,
         divisor_data: write_data[15:0],
         rx_pin: uart_rx
     };
 
     let sd = SPI {
-        data_write: address == IO_SPI_DATA && io_write,
+        data_write: page && offset == (IO_SPI_DATA as u8) && io_write,
         write_data: write_data[7:0],
-        control_write: address == IO_SPI_CONTROL && io_write,
+        control_write: page && offset == (IO_SPI_CONTROL as u8) && io_write,
         control_data: write_data[4:0],
-        divisor_write: address == IO_SPI_DIVISOR && io_write,
+        divisor_write: page && offset == (IO_SPI_DIVISOR as u8) && io_write,
         divisor_data: write_data[7:0],
         miso: sd_miso
     };
 
     let _ws2812 = WS2812 {
-        strobe: address == IO_WS2812 && io_write,
+        strobe: page && offset == (IO_WS2812 as u8) && io_write,
         write: write_data[23:0]
     };
 
@@ -126,7 +146,7 @@ module IO(
     sd_mosi = sd.mosi;
     sd_cs_n = sd.cs_n;
     ws2812 = _ws2812.out_pin;
-    video_write = address[31:14] == 2 && io_write;
+    video_write = text && io_write;
     video_address = address[13:2];
     video_data = write_data[15:0];
 
@@ -144,11 +164,15 @@ module IO(
             0xDC => read_value = if CORE_COUNT > 1 { timer_compare[source] } else { timer_compare[0] },
             0xD0 => read_value = video_cursor as u32,
             0xCC => read_value = video_scroll as u32,
+            0xC8 => read_value = video_mode as u32,
+            0xC4 => read_value = 0x40000000 | ((video_base as u32) << 2),
+            0xC0 => read_value = video_frame,
             0xB8 => read_value = sd.read_data as u32,
             0xB4 => read_value = sd.status as u32,
             0xB0 => read_value = sd.divisor as u32,
             0xA8 => read_value = (if CORE_COUNT > 1 { ipi_pending[source] } else { ipi_pending[0] }) as u32,
             0xA0 => read_value = CORE_COUNT,
+            0x7C => read_value = cat(0 as u30, true, blit_busy),
             0x80 | 0x84 | 0x88 | 0x8C | 0x90 | 0x94 | 0x98 | 0x9C => read_value = (!spinlocks[read_index[4:2]]) as u32,
             _ => {}
         }
@@ -165,17 +189,17 @@ module IO(
         cycle_counter <- cycle_counter + 1;
 
         for i in 0..CORE_COUNT {
-            if io_write && address == IO_TIMER_COMPARE && (CORE_COUNT == 1 || source == i) {
+            if io_write && page && offset == (IO_TIMER_COMPARE as u8) && (CORE_COUNT == 1 || source == i) {
                 timer_compare[i] <- write_data;
             }
 
             timer_pending[i] <- ((cycle_counter - timer_compare[i]) as i32) >= 0;
 
-            if io_write && address == IO_IPI_CLEAR && (CORE_COUNT == 1 || source == i) {
+            if io_write && page && offset == (IO_IPI_CLEAR as u8) && (CORE_COUNT == 1 || source == i) {
                 ipi_pending[i] <- false;
             }
 
-            if io_write && address == IO_IPI_SEND {
+            if io_write && page && offset == (IO_IPI_SEND as u8) {
                 ipi_pending[i] <- ipi_pending[i] || write_data[i];
             }
 
@@ -183,7 +207,7 @@ module IO(
         }
 
         if CORE_COUNT > 1 {
-            if io_write && address == IO_CORE_START {
+            if io_write && page && offset == (IO_CORE_START as u8) {
                 start_address <- write_data;
                 running <- (1 << CORE_COUNT) - 1;
             }
@@ -198,14 +222,31 @@ module IO(
         button_sync0 <- button;
         button_sync1 <- button_sync0;
 
-        if address == IO_LEDS && io_write {
+        if page && offset == (IO_LEDS as u8) && io_write {
             leds <- write_data[5:0];
         }
 
-        if address == IO_VIDEO_CURSOR && io_write {
+        if page && offset == (IO_VIDEO_CURSOR as u8) && io_write {
             video_cursor <- write_data[15:0];
-        } else if address == IO_VIDEO_SCROLL && io_write {
-            video_scroll <- write_data[4:0];
+        } else if page && offset == (IO_VIDEO_SCROLL as u8) && io_write {
+            video_scroll <- write_data[5:0];
+        } else if page && offset == (IO_VIDEO_MODE as u8) && io_write {
+            video_mode <- write_data[1:0];
+        } else if page && offset == (IO_VIDEO_BASE as u8) && io_write {
+            video_base <- write_data[22:2];
+        }
+
+        blit_start <- page && offset == (IO_BLIT_SIZE as u8) && io_write;
+
+        if page && offset == (IO_BLIT_SOURCE as u8) && io_write {
+            blit_source <- write_data[22:2];
+        } else if page && offset == (IO_BLIT_TARGET as u8) && io_write {
+            blit_target <- write_data[22:2];
+        } else if page && offset == (IO_BLIT_STRIDE as u8) && io_write {
+            blit_stride <- write_data[9:0];
+        } else if page && offset == (IO_BLIT_SIZE as u8) && io_write {
+            blit_width <- write_data[8:0];
+            blit_height <- write_data[25:16];
         }
     }
 }

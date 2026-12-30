@@ -14,16 +14,17 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "src/Common/File.zir", "src/Common/Object.zir" : *]
+use src::Common::File::_File;
+use src::Common::Object::Object;
 
-const ARCHIVE_MAGIC: u32 = 0x43524153;
+pub const ARCHIVE_MAGIC: u32 = 0x43524153;
 
-class Archive {
-    pub path: String,
-    pub objects: Vector<Object>;
+pub class Archive {
+    pub path = String(),
+    pub objects = Vector<Object>();
 
-    pub fn Read(&mut this, file: &_File) {
-        this.path = file.path;
+    pub fn Read(&mut this, file: &mut _File) {
+        this.path = file.path.Copy();
         this.objects.Resize(file.ReadWord() as usize);
 
         for object in this.objects {
@@ -31,13 +32,13 @@ class Archive {
         }
     }
 
-    pub fn Read(file: &_File) -> Archive {
+    pub fn Read(file: &mut _File) -> Archive {
         let mut archive = Archive();
         archive.Read(file);
         archive
     }
 
-    pub fn Write(&this, file: &_File) {
+    pub fn Write(&this, file: &mut _File) {
         file.WriteWord(this.objects.Length() as u32);
 
         for object in this.objects {

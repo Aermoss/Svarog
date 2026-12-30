@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-enum SectionType: u32 {
+pub enum SectionType: u32 {
     Text, Data
 }
 
-const SECTION_COUNT: usize = 2;
+pub const SECTION_COUNT: usize = 2;

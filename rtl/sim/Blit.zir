@@ -1,0 +1,163 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+const SOURCE: u32 = 0x40600000;
+const TARGET: u32 = 0x40640000;
+const EVICT: u32 = 0x40680000;
+const EVICT_BYTES: u32 = 32768;
+const LINE_BYTES: u32 = 32;
+const STRIDE: u32 = 400;
+const SENTINEL: u32 = 0xDEADBEEF;
+const CYCLES: u32 = 0xFFE8;
+const BLIT_SOURCE: u32 = 0xFF70;
+const BLIT_TARGET: u32 = 0xFF74;
+const BLIT_STRIDE: u32 = 0xFF78;
+const BLIT_SIZE: u32 = 0xFF7C;
+
+fn WriteCharacter(character: u8) {
+    while unsafe { (volatile_read(0xFFFC as *u32) & 2) != 0 } {}
+    unsafe { volatile_write(0xFFFF as *mut u8, character); }
+}
+
+fn Write(mut string: *u8) {
+    while unsafe { *string != b'\0' } {
+        WriteCharacter(unsafe { *string });
+        string += 1;
+    }
+}
+
+fn WriteHex(value: u32) {
+    let mut shift: u32 = 32;
+
+    while shift > 0 {
+        shift -= 4;
+        let digit = ((value >> shift) & 15) as u8;
+        WriteCharacter(if digit < 10 { b'0' + digit } else { b'A' + digit - 10 });
+    }
+}
+
+fn Pattern(test: u32, row: u32, column: u32) -> u32 {
+    (test << 28) ^ (row << 16) ^ column ^ 0x0A5A5000
+}
+
+fn Evict() {
+    let mut offset: u32 = 0;
+
+    while offset < EVICT_BYTES {
+        unsafe { volatile_read((EVICT + offset) as *u32); }
+        offset += LINE_BYTES;
+    }
+}
+
+fn Check(test: u32, source_offset: u32, target_offset: u32, width: u32, height: u32) -> u32 {
+    let mut row: u32 = 0;
+
+    while row < height {
+        let mut column: u32 = 0;
+
+        while column < width + 4 {
+            unsafe { volatile_write((TARGET + (row * STRIDE + target_offset + column - 2) * 4) as *mut u32, SENTINEL); }
+            column += 1;
+        }
+
+        column = 0;
+
+        while column < width {
+            unsafe { volatile_write((SOURCE + (row * STRIDE + source_offset + column) * 4) as *mut u32, Pattern(test, row, column)); }
+            column += 1;
+        }
+
+        row += 1;
+    }
+
+    Evict();
+    let start = unsafe { volatile_read(CYCLES as *u32) };
+    unsafe {
+        volatile_write(BLIT_SOURCE as *mut u32, SOURCE + source_offset * 4);
+        volatile_write(BLIT_TARGET as *mut u32, TARGET + target_offset * 4);
+        volatile_write(BLIT_STRIDE as *mut u32, STRIDE);
+        volatile_write(BLIT_SIZE as *mut u32, (height << 16) | width);
+    }
+
+    while unsafe { (volatile_read(BLIT_SIZE as *u32) & 1) != 0 } {}
+
+    let cycles = unsafe { volatile_read(CYCLES as *u32) - start };
+    Write("BLIT CYCLES ");
+    WriteHex(cycles);
+    WriteCharacter(b'\n');
+    let mut errors: u32 = 0;
+    row = 0;
+
+    while row < height {
+        let mut column: u32 = 0;
+
+        while column < width + 4 {
+            let value = unsafe { volatile_read((TARGET + (row * STRIDE + target_offset + column - 2) * 4) as *u32) };
+            let expected = if column < 2 || column >= width + 2 { SENTINEL } else { Pattern(test, row, column - 2) };
+
+            if value != expected {
+                if errors < 6 {
+                    Write("BLIT MISMATCH ");
+                    WriteHex(test);
+                    Write(" ");
+                    WriteHex(row);
+                    Write(" ");
+                    WriteHex(column);
+                    Write(" ");
+                    WriteHex(value);
+                    Write(" ");
+                    WriteHex(expected);
+                    WriteCharacter(b'\n');
+                }
+
+                errors += 1;
+            }
+
+            column += 1;
+        }
+
+        row += 1;
+    }
+
+    errors
+}
+
+@nomangle
+fn Main() {
+    unsafe {
+        volatile_write(0xFFC4 as *mut u32, 0x40700000);
+        volatile_write(0xFFC8 as *mut u32, 1);
+    }
+
+    if unsafe { (volatile_read(BLIT_SIZE as *u32) & 2) == 0 } {
+        Write("BLIT MISSING\n");
+        return;
+    }
+
+    let mut errors = Check(1, 2, 2, 396, 12);
+    errors += Check(2, 5, 13, 123, 9);
+    errors += Check(3, 63, 7, 1, 3);
+    errors += Check(4, 62, 9, 66, 4);
+    errors += Check(5, 0, 8, 64, 2);
+
+    if errors == 0 {
+        Write("BLIT OK\n");
+    } else {
+        Write("BLIT FAILED ");
+        WriteHex(errors);
+        WriteCharacter(b'\n');
+    }
+}

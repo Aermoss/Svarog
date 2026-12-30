@@ -14,35 +14,41 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/arena", "std/opt", "src/Common/Logger.zir",
-    "src/Assembler/Lexer.zir", "src/Assembler/AST.zir" : *]
+use std::arena::Arena;
+use std::sys::HostUnsigned;
+use src::Assembler::AST::*;
+use src::Assembler::Lexer::Lexer;
+use src::Assembler::Mnemonic::{Directive,  ParseRegister, StringToDirective, StringToMnemonic};
+use src::Assembler::Token::{Token, TokenType};
+use src::Common::Logger::{LogSeverity, Logger};
+use src::Common::Source::SourceSpan;
 
-class Parser {
-    arena: Arena,
-    lexer: *mut Lexer = null,
-    buffer: Vector<Token>,
+pub class Parser {
+    arena = Arena(),
+    lexer: &mut Lexer,
+    buffer = Vector<Token>(),
     previous: SourceSpan;
 
-    Parser(&mut this, lexer: *mut Lexer) {
+    Parser(&mut this, lexer: &mut Lexer) {
         this.lexer = lexer;
         this.previous = SourceSpan { file: 0, start: 0, end: 0 };
     }
 
-    fn New<T>(&mut this, args...) -> *mut T {
+    fn New<T: ASTNode>(&mut this, args...) -> &mut T {
         let node = this.arena.New<T>(args...);
         this.Finish(node);
         node
     }
 
-    fn Finish(&this, node: *mut ASTNode) {
-        if node != null && node->span.file == this.previous.file && this.previous.end > node->span.end {
-            node->span.end = this.previous.end;
+    fn Finish(&this, node: &mut ASTNode) {
+        if node.span.file == this.previous.file && this.previous.end > node.span.end {
+            node.span.end = this.previous.end;
         }
     }
 
     fn Fill(&mut this, count: usize) {
         while this.buffer.Length() < count {
-            this.buffer.PushBack(this.lexer->Next());
+            this.buffer.PushBack(this.lexer.Next());
         }
     }
 
@@ -103,7 +109,7 @@ class Parser {
             return true;
         }
 
-        Logger::Log("Expected " + _type.Describe() + ", found " + token.Describe() + ".", this.ExpectedAt(token), LogSeverity::Error);
+        Logger::Log("Expected " + _type.Describe() + ", found " + token.Describe() + ".", this.ExpectedAt(&token), LogSeverity::Error);
         false
     }
 
@@ -134,8 +140,8 @@ class Parser {
         }
     }
 
-    fn ParseInteger(&mut this, token: &Token) -> *ASTExpression {
-        let text = this.lexer->Text(token.span);
+    fn ParseInteger(&mut this, token: &Token) -> Option<&ASTExpression> {
+        let text = this.lexer.Text(token.span);
 
         let value = if text.StartsWith("0x") || text.StartsWith("0X") {
             text.SubString(2).ToInteger(16)
@@ -148,80 +154,78 @@ class Parser {
         };
 
         match value {
-            Option<HostSigned>::Some(value) => this.New<ASTIntegerLiteral>(value as u32, token.span),
-            Option<HostSigned>::None => {
+            Some(value) => Some(this.New<ASTIntegerLiteral>(value as u32, token.span)),
+            None => {
                 Logger::Log("Invalid integer literal '" + text + "'.", token.span, LogSeverity::Error);
-                null
+                None
             }
         }
     }
 
-    fn ParsePrimary(&mut this) -> *ASTExpression {
+    fn ParsePrimary(&mut this) -> Option<&ASTExpression> {
         let token = this.Current();
 
         match token._type {
             TokenType::Identifier => {
                 this.Advance();
-                let name = this.lexer->Text(token.span);
+                let name = this.lexer.Text(token.span);
 
-                match ParseRegister(name) {
-                    Option<u32>::Some(index) => this.New<ASTRegisterExpression>(index, token.span),
-                    Option<u32>::None => this.New<ASTIdentifierExpression>(name, token.span)
+                match ParseRegister(&name) {
+                    Some(index) => Some(this.New<ASTRegisterExpression>(index, token.span)),
+                    None => Some(this.New<ASTIdentifierExpression>(name, token.span))
                 }
             },
             TokenType::Number => {
                 this.Advance();
-                this.ParseInteger(token)
+                this.ParseInteger(&token)
             },
             TokenType::String => {
                 this.Advance();
-                this.New<ASTStringLiteral>(this.lexer->Unescape(token.span), token.span)
+                Some(this.New<ASTStringLiteral>(this.lexer.Unescape(token.span), token.span))
             },
             TokenType::Character => {
                 this.Advance();
-                let value = this.lexer->Unescape(token.span);
+                let value = this.lexer.Unescape(token.span);
 
                 if value.Length() != 1 {
                     Logger::Log("Invalid character literal.", token.span, LogSeverity::Error);
-                    return null;
+                    return None;
                 }
 
-                this.New<ASTCharacterLiteral>(value[0] as u8 as u32, token.span)
+                Some(this.New<ASTCharacterLiteral>(value[0] as u32, token.span))
             },
             TokenType::Dollar => {
                 this.Advance();
-                this.New<ASTAddressExpression>(token.span)
+                Some(this.New<ASTAddressExpression>(token.span))
             },
             TokenType::LeftParen => {
                 this.Advance();
-                let expression = this.ParseExpression();
-                if expression == null || !this.Expect(TokenType::RightParen) { return null; }
-                expression
+                let expression = this.ParseExpression()?;
+                if !this.Expect(TokenType::RightParen) { return None; }
+                Some(expression)
             },
             _ => {
-                Logger::Log("Expected an expression, found " + token.Describe() + ".", this.ExpectedAt(token), LogSeverity::Error);
-                null
+                Logger::Log("Expected an expression, found " + token.Describe() + ".", this.ExpectedAt(&token), LogSeverity::Error);
+                None
             }
         }
     }
 
-    fn ParseUnary(&mut this) -> *ASTExpression {
+    fn ParseUnary(&mut this) -> Option<&ASTExpression> {
         let token = this.Current();
 
         if token._type == TokenType::Not || token._type == TokenType::Minus {
             this.Advance();
-            let operand = this.ParseUnary();
-            if operand == null { return null; }
+            let operand = this.ParseUnary()?;
             let kind = if token._type == TokenType::Not { ASTUnaryKind::Not } else { ASTUnaryKind::Negate };
-            return this.New<ASTUnaryExpression>(kind, operand, token.span);
+            return Some(this.New<ASTUnaryExpression>(kind, operand, token.span));
         }
 
         this.ParsePrimary()
     }
 
-    fn ParseBinary(&mut this, min_precedence: i32) -> *ASTExpression {
-        let mut left = this.ParseUnary();
-        if left == null { return null; }
+    fn ParseBinary(&mut this, min_precedence: i32) -> Option<&ASTExpression> {
+        let mut left = this.ParseUnary()?;
 
         loop {
             let token = this.Current();
@@ -229,38 +233,35 @@ class Parser {
             if precedence < min_precedence { break; }
             this.Advance();
 
-            let right = this.ParseBinary(precedence + 1);
-            if right == null { return null; }
-            left = this.New<ASTBinaryExpression>(this.BinaryKind(token._type), left, right, left->span);
+            let right = this.ParseBinary(precedence + 1)?;
+            left = this.New<ASTBinaryExpression>(this.BinaryKind(token._type), left, right, left.span);
         }
 
-        left
+        Some(left)
     }
 
-    fn ParseExpression(&mut this) -> *ASTExpression {
+    fn ParseExpression(&mut this) -> Option<&ASTExpression> {
         this.ParseBinary(0)
     }
 
-    fn ParseOperand(&mut this) -> *ASTOperand {
+    fn ParseOperand(&mut this) -> Option<&ASTOperand> {
         let start = this.Current();
-        let expression = this.ParseExpression();
-        if expression == null { return null; }
+        let expression = this.ParseExpression()?;
 
         if this.Match(TokenType::LeftParen) {
-            let base = this.ParseExpression();
-            if base == null || !this.Expect(TokenType::RightParen) { return null; }
-            return this.New<ASTOperand>(base, expression, start.span);
+            let base = this.ParseExpression()?;
+            if !this.Expect(TokenType::RightParen) { return None; }
+            return Some(this.New<ASTOperand>(base, Some(expression), start.span));
         }
 
-        this.New<ASTOperand>(expression, null, start.span)
+        Some(this.New<ASTOperand>(expression, Option<&ASTExpression>::None, start.span))
     }
 
-    fn ParseOperands(&mut this, operands: &mut Vector<*ASTOperand>) -> bool {
+    fn ParseOperands(&mut this, operands: &mut Vector<&ASTOperand>) -> bool {
         if this.IsEndOfLine() { return true; }
 
         loop {
-            let operand = this.ParseOperand();
-            if operand == null { return false; }
+            let Some(operand) = this.ParseOperand() else { return false; };
             operands.PushBack(operand);
             if !this.Match(TokenType::Comma) { break; }
         }
@@ -274,23 +275,23 @@ class Parser {
         true
     }
 
-    fn IsRegister(&this, expression: *ASTExpression) -> bool {
-        expression->kind == ASTExpressionKind::Register
+    fn IsRegister(&this, expression: &ASTExpression) -> bool {
+        expression.kind == ASTExpressionKind::Register
     }
 
-    fn IsRelocationOffset(&this, offset: *ASTExpression) -> bool {
-        if offset->kind != ASTExpressionKind::Identifier { return false; }
-        let name = (offset as *ASTIdentifierExpression)->name;
+    fn IsRelocationOffset(&this, offset: &ASTExpression) -> bool {
+        if offset.kind != ASTExpressionKind::Identifier { return false; }
+        let name = (offset as &ASTIdentifierExpression).name.Copy();
         name == "hi" || name == "lo"
     }
 
-    fn ValidateOperands(&mut this, instruction: *ASTInstructionStatement) -> bool {
-        let signature = instruction->mnemonic.Signature().ToString();
-        let name = instruction->mnemonic.ToString();
-        let &operands = instruction->operands;
+    fn ValidateOperands(&mut this, instruction: &ASTInstructionStatement) -> bool {
+        let signature = instruction.mnemonic.Signature().ToString();
+        let name = instruction.mnemonic.ToString();
+        let &operands = instruction.operands;
 
         if operands.Length() != signature.Length() {
-            Logger::Log("Instruction '" + name + "' expects " + String::FromInteger(signature.Length() as HostUnsigned) + " operand(s), but " + String::FromInteger(operands.Length() as HostUnsigned) + " were given.", instruction->span, LogSeverity::Error);
+            Logger::Log("Instruction '" + name + "' expects " + String::FromInteger(signature.Length() as HostUnsigned) + " operand(s), but " + String::FromInteger(operands.Length() as HostUnsigned) + " were given.", instruction.span, LogSeverity::Error);
             return false;
         }
 
@@ -300,35 +301,35 @@ class Parser {
             let (operand, kind) = (operands[i], signature[i]);
             let number = String::FromInteger(i as HostUnsigned + 1);
 
-            if kind == 'A' {
-                if !this.IsRegister(operand->expression) {
-                    Logger::Log("Instruction '" + name + "' expects an address register '(reg)' for operand " + number + ".", operand->span, LogSeverity::Error);
+            if kind == b'A' {
+                if !this.IsRegister(operand.expression) {
+                    Logger::Log("Instruction '" + name + "' expects an address register '(reg)' for operand " + number + ".", operand.span, LogSeverity::Error);
                     valid = false;
                 }
 
                 continue;
             }
 
-            if kind == 'M' {
-                if operand->offset == null {
-                    Logger::Log("Instruction '" + name + "' requires dereference operator 'offset(reg)' for operand " + number + ".", operand->span, LogSeverity::Error);
+            if kind == b'M' {
+                if operand.offset.IsNone() {
+                    Logger::Log("Instruction '" + name + "' requires dereference operator 'offset(reg)' for operand " + number + ".", operand.span, LogSeverity::Error);
                     valid = false;
-                } else if !this.IsRegister(operand->expression) {
-                    Logger::Log("Expected a register inside the parentheses of operand " + number + " of '" + name + "'.", operand->expression->span, LogSeverity::Error);
+                } else if !this.IsRegister(operand.expression) {
+                    Logger::Log("Expected a register inside the parentheses of operand " + number + " of '" + name + "'.", operand.expression.span, LogSeverity::Error);
                     valid = false;
                 }
 
                 continue;
             }
 
-            if operand->offset != null && !this.IsRelocationOffset(operand->offset) {
-                Logger::Log("Instruction '" + name + "' does not support dereference operator for operand " + number + ".", operand->span, LogSeverity::Error);
+            if operand.offset.IsSome() && !this.IsRelocationOffset(operand.offset.Unwrap()) {
+                Logger::Log("Instruction '" + name + "' does not support dereference operator for operand " + number + ".", operand.span, LogSeverity::Error);
                 valid = false;
                 continue;
             }
 
-            if kind == 'R' && !this.IsRegister(operand->expression) {
-                Logger::Log("Expected a register for operand " + number + " of '" + name + "'.", operand->span, LogSeverity::Error);
+            if kind == b'R' && !this.IsRegister(operand.expression) {
+                Logger::Log("Expected a register for operand " + number + " of '" + name + "'.", operand.span, LogSeverity::Error);
                 valid = false;
             }
         }
@@ -336,26 +337,26 @@ class Parser {
         valid
     }
 
-    fn ValidateDirective(&mut this, statement: *ASTDirectiveStatement) -> bool {
-        let name = statement->directive.ToString();
-        let &operands = statement->operands;
+    fn ValidateDirective(&mut this, statement: &ASTDirectiveStatement) -> bool {
+        let name = statement.directive.ToString();
+        let &operands = statement.operands;
 
-        if (statement->directive == Directive::Align || statement->directive == Directive::Space) && operands.Length() != 1 {
-            Logger::Log("Directive '" + name + "' expects 1 operand, but " + String::FromInteger(operands.Length() as HostUnsigned) + " were given.", statement->span, LogSeverity::Error);
+        if (statement.directive == Directive::Align || statement.directive == Directive::Space) && operands.Length() != 1 {
+            Logger::Log("Directive '" + name + "' expects 1 operand, but " + String::FromInteger(operands.Length() as HostUnsigned) + " were given.", statement.span, LogSeverity::Error);
             return false;
         }
 
         let mut valid = true;
 
         for operand in operands {
-            if operand->offset != null {
-                Logger::Log("Directive '" + name + "' does not support dereference operator.", operand->span, LogSeverity::Error);
+            if operand.offset.IsSome() {
+                Logger::Log("Directive '" + name + "' does not support dereference operator.", operand.span, LogSeverity::Error);
                 valid = false;
-            } else if statement->directive == Directive::String && !(operand->expression->kind == ASTExpressionKind::Literal && (operand->expression as *ASTLiteral)->kind == ASTLiteralKind::String) {
-                Logger::Log("Directive '.string' expects string literals.", operand->span, LogSeverity::Error);
+            } else if statement.directive == Directive::String && !(operand.expression.kind == ASTExpressionKind::Literal && (operand.expression as &ASTLiteral).kind == ASTLiteralKind::String) {
+                Logger::Log("Directive '.string' expects string literals.", operand.span, LogSeverity::Error);
                 valid = false;
-            } else if (statement->directive == Directive::Global || statement->directive == Directive::Extern) && operand->expression->kind != ASTExpressionKind::Identifier {
-                Logger::Log("Directive '" + name + "' expects symbol names.", operand->span, LogSeverity::Error);
+            } else if (statement.directive == Directive::Global || statement.directive == Directive::Extern) && operand.expression.kind != ASTExpressionKind::Identifier {
+                Logger::Log("Directive '" + name + "' expects symbol names.", operand.span, LogSeverity::Error);
                 valid = false;
             }
         }
@@ -363,77 +364,73 @@ class Parser {
         valid
     }
 
-    fn ParseStatement(&mut this) -> *ASTStatement {
+    fn ParseStatement(&mut this) -> Option<&ASTStatement> {
         let token = this.Current();
 
         if token._type != TokenType::Identifier {
             Logger::Log("Expected a label, instruction or directive, found " + token.Describe() + ".", token.span, LogSeverity::Error);
             this.SkipLine();
-            return null;
+            return None;
         }
 
         this.Advance();
-        let name = this.lexer->Text(token.span);
+        let name = this.lexer.Text(token.span);
 
         if this.Current()._type == TokenType::Colon {
             let label = this.New<ASTLabelStatement>(name, token.span);
             this.Advance();
-            return label;
+            return Some(label);
         }
 
         if name.StartsWith('.') {
-            let directive = match StringToDirective(name) {
-                Option<Directive>::Some(directive) => directive,
-                Option<Directive>::None => {
+            let directive = match StringToDirective(&name) {
+                Some(directive) => directive,
+                None => {
                     Logger::Log("Unknown directive: '" + name + "'.", token.span, LogSeverity::Error);
                     this.SkipLine();
-                    return null;
+                    return None;
                 }
             };
 
             let statement = this.New<ASTDirectiveStatement>(directive, token.span);
 
-            if !this.ParseOperands(statement->operands) {
+            if !this.ParseOperands(&mut statement.operands) {
                 this.SkipLine();
-                return null;
+                return None;
             }
 
             this.Finish(statement);
-            if !this.ValidateDirective(statement) { return null; }
-            return statement;
+            if !this.ValidateDirective(statement) { return None; }
+            return Some(statement);
         }
 
-        let mnemonic = match StringToMnemonic(name) {
-            Option<Mnemonic>::Some(mnemonic) => mnemonic,
-            Option<Mnemonic>::None => {
+        let mnemonic = match StringToMnemonic(&name) {
+            Some(mnemonic) => mnemonic,
+            None => {
                 Logger::Log("Unknown mnemonic: '" + name + "'.", token.span, LogSeverity::Error);
                 this.SkipLine();
-                return null;
+                return None;
             }
         };
 
         let statement = this.New<ASTInstructionStatement>(mnemonic, token.span);
 
-        if !this.ParseOperands(statement->operands) {
+        if !this.ParseOperands(&mut statement.operands) {
             this.SkipLine();
-            return null;
+            return None;
         }
 
         this.Finish(statement);
-        if !this.ValidateOperands(statement) { return null; }
-        statement
+        if !this.ValidateOperands(statement) { return None; }
+        Some(statement)
     }
 
-    pub fn Parse(&mut this) -> *ASTModule {
+    pub fn Parse(&mut this) -> &ASTModule {
         let module = this.arena.New<ASTModule>();
 
         while this.Current()._type != TokenType::EndOfFile {
             if this.Match(TokenType::NewLine) { continue; }
-            let statement = this.ParseStatement();
-
-            if statement != null {
-                module->statements.PushBack(statement);
-            }
+            if let Some(statement) = this.ParseStatement() { module.statements.PushBack(statement); }
         }
 
         module

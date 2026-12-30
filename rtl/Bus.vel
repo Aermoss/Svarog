@@ -30,16 +30,22 @@ module Bus(
     core_sdram_address: in [u21; CORE_COUNT],
     core_sdram_data: in [u32; CORE_COUNT],
     core_sdram_dqm: in [u4; CORE_COUNT],
+    core_sdram_next_data: in [u32; CORE_COUNT],
+    core_sdram_next_dqm: in [u4; CORE_COUNT],
     core_sdram_ready: out [bool; CORE_COUNT],
     core_sdram_valid: out [bool; CORE_COUNT],
+    core_sdram_fetch: out [bool; CORE_COUNT],
     sdram_ready: in bool,
     sdram_valid: in bool,
+    sdram_fetch: in bool,
     sdram_start: out bool,
     sdram_write: out bool,
     sdram_length: out u3,
     sdram_address: out u21,
     sdram_data: out u32,
     sdram_dqm: out u4,
+    sdram_next_data: out u32,
+    sdram_next_dqm: out u4,
 
     core_flash_request: in [bool; CORE_COUNT],
     core_flash_address: in [u24; CORE_COUNT],
@@ -106,6 +112,7 @@ module Bus(
 
         core_sdram_ready[i] = sdram_ready && sdram_grant == i;
         core_sdram_valid[i] = sdram_valid && sdram_owner == i;
+        core_sdram_fetch[i] = sdram_fetch && sdram_owner == i;
         core_flash_ready[i] = flash_ready && flash_busy && flash_owner == i;
         core_fetch_grant[i] = core_fetch_request[i] && fetch_pick == i;
         core_own_grant[i] = own_state == Ownership::Grant && own_holder == i;
@@ -132,6 +139,8 @@ module Bus(
     sdram_address = core_sdram_address[sdram_grant];
     sdram_data = core_sdram_data[sdram_grant];
     sdram_dqm = core_sdram_dqm[sdram_grant];
+    sdram_next_data = core_sdram_next_data[sdram_owner];
+    sdram_next_dqm = core_sdram_next_dqm[sdram_owner];
     io_access = tx_state == Transaction::Execute && tx_io;
     io_index = io_address[7:0];
     fetch_word = bram.fetch_word;

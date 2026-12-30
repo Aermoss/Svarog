@@ -16,37 +16,49 @@
 
 #[include "TMDSEncoder.vel"]
 
-const VIDEO_COLUMNS = 80;
-const VIDEO_ROWS = 30;
-const H_VISIBLE: u10 = 640;
-const H_SYNC_START: u10 = 656;
-const H_SYNC_END: u10 = 752;
-const H_TOTAL: u10 = 800;
-const V_VISIBLE: u10 = 480;
-const V_SYNC_START: u10 = 490;
-const V_SYNC_END: u10 = 492;
-const V_TOTAL: u10 = 525;
+const H_VISIBLE: u11 = 800;
+const H_SYNC_START: u11 = 840;
+const H_SYNC_END: u11 = 968;
+const H_TOTAL: u11 = 1056;
+const V_VISIBLE: u10 = 600;
+const V_SYNC_START: u10 = 601;
+const V_SYNC_END: u10 = 605;
+const V_TOTAL: u10 = 628;
+const LINE_WORDS: u9 = 400;
+const BURST_WORDS: u7 = 64;
+const TEXT_ROWS: u6 = 37;
+const TEXT_CELLS: u12 = 3700;
 
 module Video(
     cpu_clk: in clock,
+    cpu_rst: in reset,
     pixel_clk: in clock,
     video_rst: in reset,
     text_write: in bool,
     text_address: in u12,
     text_data: in u16,
     cursor: in u16,
-    scroll: in u5,
+    scroll: in u6,
+    mode: in u2,
+    base: in u21,
+    frame_count: out reg u32 = 0,
+    dma_request: out bool,
+    dma_address: out u21,
+    dma_length: out u6,
+    dma_ready: in bool,
+    dma_valid: in bool,
+    dma_data: in u32,
     symbol_blue: out u10,
     symbol_green: out u10,
     symbol_red: out u10
 ) {
-    reg text: [u16; 2400];
+    reg text: [u16; 3700];
     reg font: [u8; 4096] = readmemh("C:/Users/rencb/Documents/GitHub/Svarog/font.hex");
     reg cursor_sync0: u16 = 0;
     reg cursor_sync1: u16 = 0;
-    reg scroll_sync0: u5 = 0;
-    reg scroll_sync1: u5 = 0;
-    reg h: u10 = 0;
+    reg scroll_sync0: u6 = 0;
+    reg scroll_sync1: u6 = 0;
+    reg h: u11 = 0;
     reg v: u10 = 0;
     reg frame: u6 = 0;
     reg cell_word: u16;
@@ -57,25 +69,65 @@ module Video(
     reg active1: bool = false;
     reg active2: bool = false;
     reg active3: bool = false;
-    reg hsync1: bool = true;
-    reg hsync2: bool = true;
-    reg hsync3: bool = true;
-    reg vsync1: bool = true;
-    reg vsync2: bool = true;
-    reg vsync3: bool = true;
+    reg hsync1: bool = false;
+    reg hsync2: bool = false;
+    reg hsync3: bool = false;
+    reg vsync1: bool = false;
+    reg vsync2: bool = false;
+    reg vsync3: bool = false;
     reg cursor1: bool;
     reg cursor2: bool;
     reg colors2: u8;
     reg rgb: u24;
     wire color_rgb: u24;
 
-    let row = v[8:4];
+    reg line_buffer: [u32; 1024];
+    reg pixel_word: u32;
+    reg pixel_odd: bool;
+    reg pixel_color: u16;
+    reg mode_sync0: u2 = 0;
+    reg mode_sync1: u2 = 0;
+    reg fetch_toggle: bool = false;
+    reg fetch_line: u10 = 0;
+    reg frame_toggle: bool = false;
+
+    reg fetch_sync0: bool = false;
+    reg fetch_sync1: bool = false;
+    reg fetch_seen: bool = false;
+    reg frame_sync0: bool = false;
+    reg frame_sync1: bool = false;
+    reg frame_seen: bool = false;
+    reg frame_base: u21 = 0;
+    reg dma_active: bool = false;
+    reg dma_bank: bool = false;
+    reg dma_next: u21 = 0;
+    reg dma_issued: u9 = 0;
+    reg dma_received: u9 = 0;
+
+    let row = v[9:4] as u6;
     let column = h[9:3];
-    let row_sum = (row as u6) + (scroll_sync1 as u6);
-    let shown_row = (if row_sum >= 30 { row_sum - 30 } else { row_sum })[4:0];
-    let cell_index = (shown_row as u12) * 80 + (column as u12);
+    let text_shown = row < TEXT_ROWS;
+    let row_sum = (row as u7) + (scroll_sync1 as u7);
+    let shown_row = (if row_sum >= (TEXT_ROWS as u7) { row_sum - (TEXT_ROWS as u7) } else { row_sum })[5:0];
+    let cell_index = ((shown_row as u12) << 6) + ((shown_row as u12) << 5) + ((shown_row as u12) << 2) + (column as u12);
     let foreground = glyph_row[7 - pixel2] || cursor2;
     let color = if foreground { colors2[3:0] } else { colors2[7:4] };
+    let graphics_on = mode_sync1[0];
+    let text_on = mode_sync1[1];
+    let show_text = text_on && (!graphics_on || foreground);
+    let graphic_rgb = cat(pixel_color[15:11], pixel_color[15:13], pixel_color[10:5], pixel_color[10:9], pixel_color[4:0], pixel_color[4:2]);
+    let next_line = if v == V_TOTAL - 1 { 0 as u10 } else { v + 1 };
+    let aligned_base = cat(base[20:3], 0 as u3);
+    let line_offset = ((fetch_line as u21) << 8) + ((fetch_line as u21) << 7) + ((fetch_line as u21) << 4);
+    let line_address = (if fetch_line == 0 { aligned_base } else { frame_base }) + line_offset;
+
+    let words_left = LINE_WORDS - dma_issued;
+    let to_boundary = (BURST_WORDS - (dma_next[5:0] as u7)) as u9;
+    let chunk = if words_left < to_boundary { words_left } else { to_boundary };
+
+    dma_request = dma_active && dma_issued != LINE_WORDS && dma_received == dma_issued;
+    dma_address = dma_next;
+    dma_length = (chunk - 1)[5:0];
 
     let blue = TMDSEncoder {
         clk: pixel_clk,
@@ -129,8 +181,50 @@ module Video(
     }
 
     seq(cpu_clk) {
-        if text_write && text_address < 2400 {
+        if text_write && text_address < TEXT_CELLS {
             text[text_address] <- text_data;
+        }
+
+        if dma_valid {
+            line_buffer[cat(dma_bank, dma_received)] <- dma_data;
+        }
+    }
+
+    seq(cpu_clk, cpu_rst) {
+        fetch_sync0 <- fetch_toggle;
+        fetch_sync1 <- fetch_sync0;
+        frame_sync0 <- frame_toggle;
+        frame_sync1 <- frame_sync0;
+
+        if frame_sync1 != frame_seen {
+            frame_seen <- frame_sync1;
+            frame_count <- frame_count + 1;
+        }
+
+        if fetch_sync1 != fetch_seen {
+            fetch_seen <- fetch_sync1;
+            dma_active <- mode[0];
+            dma_bank <- fetch_line[0];
+            dma_next <- line_address;
+            dma_issued <- 0;
+            dma_received <- 0;
+
+            if fetch_line == 0 {
+                frame_base <- aligned_base;
+            }
+        } else {
+            if dma_request && dma_ready {
+                dma_issued <- dma_issued + chunk;
+                dma_next <- dma_next + (chunk as u21);
+            }
+
+            if dma_valid {
+                dma_received <- dma_received + 1;
+
+                if dma_received == LINE_WORDS - 1 {
+                    dma_active <- false;
+                }
+            }
         }
     }
 
@@ -140,28 +234,43 @@ module Video(
         scroll_sync0 <- scroll;
         scroll_sync1 <- scroll_sync0;
 
-        cell_word <- text[cell_index];
+        cell_word <- if text_shown { text[cell_index] } else { 0 };
         pixel1 <- h[2:0];
         line1 <- v[3:0];
-        cursor1 <- cursor_sync1[15] && column == cursor_sync1[6:0] && row == cursor_sync1[12:8] && frame[5];
+        cursor1 <- cursor_sync1[15] && column == cursor_sync1[6:0] && row == cursor_sync1[13:8] && frame[5];
 
         glyph_row <- font[cat(cell_word[7:0], line1)];
         colors2 <- cell_word[15:8];
         pixel2 <- pixel1;
         cursor2 <- cursor1 && line1 >= 14;
-        rgb <- color_rgb;
+
+        mode_sync0 <- mode;
+        mode_sync1 <- mode_sync0;
+        pixel_word <- line_buffer[cat(v[0], h[9:1])];
+        pixel_odd <- h[0];
+        pixel_color <- if pixel_odd { pixel_word[31:16] } else { pixel_word[15:0] };
+        rgb <- if show_text { color_rgb } else if graphics_on { graphic_rgb } else { 0 };
     }
 
     seq(pixel_clk, video_rst) {
         active1 <- h < H_VISIBLE && v < V_VISIBLE;
-        hsync1 <- !(h >= H_SYNC_START && h < H_SYNC_END);
-        vsync1 <- !(v >= V_SYNC_START && v < V_SYNC_END);
+        hsync1 <- h >= H_SYNC_START && h < H_SYNC_END;
+        vsync1 <- v >= V_SYNC_START && v < V_SYNC_END;
         active2 <- active1;
         hsync2 <- hsync1;
         vsync2 <- vsync1;
         active3 <- active2;
         hsync3 <- hsync2;
         vsync3 <- vsync2;
+
+        if h == 0 && next_line < V_VISIBLE {
+            fetch_line <- next_line;
+            fetch_toggle <- !fetch_toggle;
+        }
+
+        if h == 0 && v == V_SYNC_START {
+            frame_toggle <- !frame_toggle;
+        }
 
         if h == H_TOTAL - 1 {
             h <- 0;

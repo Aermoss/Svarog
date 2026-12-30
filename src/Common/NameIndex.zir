@@ -14,13 +14,9 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "std/opt" : *]
-
-class NameIndex {
-    keys: Vector<String>,
-    slots: Vector<u32>;
-
-    NameIndex(&mut this) {}
+pub class NameIndex {
+    keys = Vector<String>(),
+    slots = Vector<u32>();
 
     pub fn Length(&this) -> usize {
         this.keys.Length()
@@ -32,7 +28,7 @@ class NameIndex {
 
     pub fn Find(&this, name: &String) -> Option<usize> {
         if this.slots.Empty() {
-            return Option<usize>::None;
+            return None;
         }
 
         let mask = this.slots.Length() - 1;
@@ -42,11 +38,11 @@ class NameIndex {
             let entry = this.slots[slot];
 
             if entry == 0 {
-                return Option<usize>::None;
+                return None;
             }
 
             if this.keys[(entry - 1) as usize] == name {
-                return Option<usize>::Some((entry - 1) as usize);
+                return Some((entry - 1) as usize);
             }
 
             slot = (slot + 1) & mask;
@@ -54,7 +50,7 @@ class NameIndex {
     }
 
     pub fn Insert(&mut this, name: &String) -> usize {
-        if let Option<usize>::Some(index) = this.Find(name) {
+        if let Some(index) = this.Find(name) {
             return index;
         }
 
@@ -62,7 +58,7 @@ class NameIndex {
             this.Grow();
         }
 
-        this.keys.PushBack(name);
+        this.keys.PushBack(name.Copy());
         this.Place(this.keys.Length() - 1);
         this.keys.Length() - 1
     }

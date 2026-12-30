@@ -14,30 +14,32 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "src/Common/File.zir", "src/Common/Endian.zir" : *]
+use std::sys::HostUnsigned;
+use src::Common::Endian::ByteSwap32;
+use src::Common::File::_File;
 
-const EXECUTABLE_MAGIC: u32 = 0x45584553;
+pub const EXECUTABLE_MAGIC: u32 = 0x45584553;
 
-enum OutputFormat: u32 {
+pub enum OutputFormat: u32 {
     Binary, Hexadecimal, Executable
 }
 
-class Binary {
-    pub words: Vector<u32>,
-    pub relocations: Vector<u32>,
+pub class Binary {
+    pub words = Vector<u32>(),
+    pub relocations = Vector<u32>(),
     pub entry: u32 = 0;
 
-    pub fn Write(&this, file: &_File) {
+    pub fn Write(&this, file: &mut _File) {
         let mut words = Vector<u32>();
 
         for word in this.words {
             words.PushBack(ByteSwap32(word));
         }
 
-        file.WriteWords(words.Data(), words.Length());
+        file.WriteWords(words.AsSlice());
     }
 
-    pub fn WriteHexadecimal(&this, file: &_File) {
+    pub fn WriteHexadecimal(&this, file: &mut _File) {
         for word in this.words {
             let mut result = String::FromInteger(word as HostUnsigned, 16);
 
@@ -45,16 +47,16 @@ class Binary {
                 result = "0" + result;
             } result += "\n";
 
-            file.WriteBytes(result.Data() as *u8, result.Length());
+            file.WriteBytes(unsafe { slice(result.Data() as *u8, result.Length()) });
         }
     }
 
-    pub fn WriteExecutable(&this, file: &_File) {
+    pub fn WriteExecutable(&this, file: &mut _File) {
         file.WriteWord(EXECUTABLE_MAGIC);
         file.WriteWord(this.entry);
         file.WriteWord(this.words.Length() as u32);
         file.WriteWord(this.relocations.Length() as u32);
-        file.WriteWords(this.words.Data(), this.words.Length());
-        file.WriteWords(this.relocations.Data(), this.relocations.Length());
+        file.WriteWords(this.words.AsSlice());
+        file.WriteWords(this.relocations.AsSlice());
     }
 }

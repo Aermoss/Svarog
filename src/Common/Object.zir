@@ -14,47 +14,49 @@
  * limitations under the License.
  */
 
-#[include "std/str", "std/vec", "src/Common/File.zir", "src/Common/Section.zir",
-    "src/Common/Symbol.zir", "src/Common/Relocation.zir" : *]
+use src::Common::File::_File;
+use src::Common::Relocation::Relocation;
+use src::Common::Section::SECTION_COUNT;
+use src::Common::Symbol::Symbol;
 
-const OBJECT_MAGIC: u32 = 0x4A424F53;
+pub const OBJECT_MAGIC: u32 = 0x4A424F53;
 
-class Object {
-    pub path: String,
-    pub sections: Vector<Vector<u32>>,
-    pub section_bases: Vector<u32>,
-    pub symbols: Vector<Symbol>,
-    pub relocations: Vector<Relocation>;
+pub class Object {
+    pub path = String(),
+    pub sections = Vector<Vector<u32>>(),
+    pub section_bases = Vector<u32>(),
+    pub symbols = Vector<Symbol>(),
+    pub relocations = Vector<Relocation>();
 
-    pub fn Read(&mut this, file: &_File) {
-        this.path = file.path;
+    pub fn Read(&mut this, file: &mut _File) {
+        this.path = file.path.Copy();
         this.sections.Resize(SECTION_COUNT);
 
         for section in this.sections {
             let size = file.ReadWord() as usize;
             section.Resize(size);
-            file.ReadWords(section.Data(), size);
+            file.ReadWords(section.AsSlice());
         }
 
-        for i in 0..file.ReadWord() {
+        for _ in 0..file.ReadWord() {
             this.symbols.PushBack(Symbol::Read(file));
         }
 
-        for i in 0..file.ReadWord() {
+        for _ in 0..file.ReadWord() {
             this.relocations.PushBack(Relocation::Read(file));
         }
     }
 
-    pub fn Read(file: &_File) -> Object {
+    pub fn Read(file: &mut _File) -> Object {
         let mut object = Object();
         object.Read(file);
         object
     }
 
-    pub fn Write(&this, file: &_File) {
+    pub fn Write(&this, file: &mut _File) {
         for section in this.sections {
             file.WriteWord(section.Length() as u32);
-            file.WriteWords(section.Data(), section.Length());
+            file.WriteWords(section.AsSlice());
         }
 
         file.WriteWord(this.symbols.Length() as u32);

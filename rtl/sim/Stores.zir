@@ -1,0 +1,210 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+const REGION: u32 = 0x40600000;
+const WORDS: u32 = 4096;
+const EVICT: u32 = 0x40680000;
+const EVICT_BYTES: u32 = 32768;
+const LINE_BYTES: u32 = 32;
+const REVERSED: u32 = 3000;
+const REPEATED: u32 = 3500;
+const COPY: u32 = 0x40640000;
+const FILL: u32 = 0x40620000;
+const CYCLES: u32 = 0xFFE8;
+
+fn WriteCharacter(character: u8) {
+    while unsafe { (volatile_read(0xFFFC as *u32) & 2) != 0 } {}
+    unsafe { volatile_write(0xFFFF as *mut u8, character); }
+}
+
+fn Write(mut string: *u8) {
+    while unsafe { *string != b'\0' } {
+        WriteCharacter(unsafe { *string });
+        string += 1;
+    }
+}
+
+fn WriteHex(value: u32) {
+    let mut shift: u32 = 32;
+
+    while shift > 0 {
+        shift -= 4;
+        let digit = ((value >> shift) & 15) as u8;
+        WriteCharacter(if digit < 10 { b'0' + digit } else { b'A' + digit - 10 });
+    }
+}
+
+fn First(index: u32) -> u32 {
+    index ^ 0x5A5A0000
+}
+
+fn Expected(index: u32) -> u32 {
+    let mut value = First(index);
+
+    if index % 3 == 0 {
+        let shift = (index % 4) * 8;
+        value = (value & !(0xFFu32 << shift)) | (((index & 0xFF) ^ 0x5A) << shift);
+    } else if index % 3 == 1 {
+        let shift = (index % 2) * 16;
+        value = (value & !(0xFFFFu32 << shift)) | (((index * 7 + 3) & 0xFFFF) << shift);
+    }
+
+    if index >= REVERSED && index < REVERSED + 64 {
+        value = !index;
+    }
+
+    if index >= REPEATED && index < REPEATED + 16 {
+        value = index + 0xC0DE0000;
+    }
+
+    value
+}
+
+fn Cycles() -> u32 {
+    unsafe { volatile_read(CYCLES as *u32) }
+}
+
+fn Report(name: *u8, cycles: u32) {
+    Write(name);
+    WriteHex(cycles);
+    WriteCharacter(b'\n');
+}
+
+@nomangle
+fn Main() {
+    let mut index: u32 = 0;
+    while index < WORDS {
+        unsafe { volatile_write((REGION + index * 4) as *mut u32, First(index)); }
+        index += 1;
+    }
+
+    let fill_start = Cycles();
+    let mut target = unsafe { FILL as *mut u32 };
+    let mut count: u32 = 0;
+
+    while count < WORDS {
+        unsafe {
+            target[0] = count;
+            target[1] = count;
+            target[2] = count;
+            target[3] = count;
+            target[4] = count;
+            target[5] = count;
+            target[6] = count;
+            target[7] = count;
+        }
+
+        target += 8;
+        count += 8;
+    }
+
+    Report("FILL CYCLES ", Cycles() - fill_start);
+    let copy_start = Cycles();
+    let mut source = unsafe { REGION as *mut u32 };
+    unsafe { target = COPY as *mut u32; }
+    count = 0;
+
+    while count < WORDS {
+        unsafe {
+            target[0] = source[0];
+            target[1] = source[1];
+            target[2] = source[2];
+            target[3] = source[3];
+            target[4] = source[4];
+            target[5] = source[5];
+            target[6] = source[6];
+            target[7] = source[7];
+        }
+
+        target += 8;
+        source += 8;
+        count += 8;
+    }
+
+    Report("COPY CYCLES ", Cycles() - copy_start);
+    index = 0;
+
+    while index < WORDS {
+        let word = REGION + index * 4;
+
+        if index % 3 == 0 {
+            unsafe { volatile_write((word + index % 4) as *mut u8, ((index & 0xFF) ^ 0x5A) as u8); }
+        } else if index % 3 == 1 {
+            unsafe { volatile_write((word + (index % 2) * 2) as *mut u16, ((index * 7 + 3) & 0xFFFF) as u16); }
+        }
+
+        index += 1;
+    }
+
+    index = REVERSED + 64;
+
+    while index > REVERSED {
+        index -= 1;
+        unsafe { volatile_write((REGION + index * 4) as *mut u32, !index); }
+    }
+
+    let mut round: u32 = 0;
+
+    while round < 4 {
+        index = REPEATED;
+
+        while index < REPEATED + 16 {
+            unsafe { volatile_write((REGION + index * 4) as *mut u32, index + 0xC0DE0000 + 3 - round); }
+            index += 1;
+        }
+
+        round += 1;
+    }
+
+    let mut offset: u32 = 0;
+
+    while offset < EVICT_BYTES {
+        unsafe { volatile_read((EVICT + offset) as *u32); }
+        offset += LINE_BYTES;
+    }
+
+    let mut errors: u32 = 0;
+    index = 0;
+
+    while index < WORDS {
+        let value = unsafe { volatile_read((REGION + index * 4) as *u32) };
+        let expected = Expected(index);
+
+        if value != expected {
+            if errors < 8 {
+                Write("STORE MISMATCH ");
+                WriteHex(index);
+                Write(" ");
+                WriteHex(value);
+                Write(" ");
+                WriteHex(expected);
+                WriteCharacter(b'\n');
+            }
+
+            errors += 1;
+        }
+
+        index += 1;
+    }
+
+    if errors == 0 {
+        Write("STORES OK\n");
+    } else {
+        Write("STORES FAILED ");
+        WriteHex(errors);
+        WriteCharacter(b'\n');
+    }
+}

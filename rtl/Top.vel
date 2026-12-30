@@ -14,11 +14,45 @@
  * limitations under the License.
  */
 
-#[include "System.vel", "Flash.vel", "SDRAM.vel", "Video.vel"]
+#[include "System.vel", "Flash.vel", "SDRAM.vel", "SDRAMArbiter.vel", "Blitter.vel", "Video.vel"]
 
 extern module Gowin_rPLL(clkin: in clock, reset: in bool, clkout: out clock, clkoutp: out clock, lock: out bool);
 
-extern module Gowin_rPLL_video(clkin: in clock, clkout: out clock, lock: out bool);
+extern module rPLL<FCLKIN, IDIV_SEL, FBDIV_SEL, ODIV_SEL, DYN_DA_EN, DUTYDA_SEL, PSDA_SEL, DEVICE>(
+    CLKOUT: out clock,
+    CLKOUTP: out clock,
+    CLKOUTD: out clock,
+    CLKOUTD3: out clock,
+    LOCK: out bool,
+    CLKIN: in clock,
+    CLKFB: in bool,
+    FBDSEL: in u6,
+    IDSEL: in u6,
+    ODSEL: in u6,
+    PSDA: in u4,
+    DUTYDA: in u4,
+    FDLY: in u4,
+    RESET: in bool,
+    RESET_P: in bool
+);
+
+module VideoPLL(clkin: in clock, clkout: out clock, lock: out bool) {
+    let pll = rPLL<FCLKIN: "27", IDIV_SEL: 4, FBDIV_SEL: 36, ODIV_SEL: 4, DYN_DA_EN: "true", DUTYDA_SEL: "1000", PSDA_SEL: "0000", DEVICE: "GW2AR-18C"> {
+        CLKIN: clkin,
+        CLKFB: false,
+        FBDSEL: 0,
+        IDSEL: 0,
+        ODSEL: 0,
+        PSDA: 0,
+        DUTYDA: 0,
+        FDLY: 0,
+        RESET: false,
+        RESET_P: false
+    };
+
+    clkout = pll.CLKOUT;
+    lock = pll.LOCK;
+}
 
 extern module SDRAM_Controller_HS_Top(
     O_sdram_clk: out bool,
@@ -126,9 +160,28 @@ module Top(
         button,
         flash_data: flash0.read_data,
         flash_ready: flash0.ready,
-        sdram_ready: sdram0.ready,
-        sdram_valid: sdram0.read_valid,
-        sdram_read_data: sdram0.read_data
+        sdram_ready: arbiter.cpu_ready,
+        sdram_valid: arbiter.cpu_valid,
+        sdram_read_data: sdram0.read_data,
+        sdram_fetch: arbiter.cpu_fetch,
+        video_frame: video0.frame_count,
+        blit_busy: blitter0.busy
+    };
+
+    let blitter0 = Blitter {
+        clk: sys_clk,
+        rst: rst_reg,
+        start: system0.blit_start,
+        source: system0.blit_source,
+        target: system0.blit_target,
+        stride: system0.blit_stride,
+        width: system0.blit_width,
+        height: system0.blit_height,
+        drained: system0.sdram_drained,
+        granted: arbiter.blit_granted,
+        valid: arbiter.blit_valid,
+        read_data: sdram0.read_data,
+        fetch: arbiter.blit_fetch
     };
 
     uart_tx = system0.uart_tx;
@@ -150,15 +203,42 @@ module Top(
     spi_clk_pin = flash0.flash_sck;
     spi_mosi_pin = flash0.flash_mosi;
 
+    let arbiter = SDRAMArbiter {
+        clk: sys_clk,
+        rst: rst_reg,
+        video_request: video0.dma_request,
+        video_length: video0.dma_length,
+        video_address: video0.dma_address,
+        cpu_start: system0.sdram_start,
+        cpu_write: system0.sdram_write,
+        cpu_length: system0.sdram_length,
+        cpu_address: system0.sdram_address,
+        cpu_data: system0.sdram_data,
+        cpu_dqm: system0.sdram_dqm,
+        cpu_next_data: system0.sdram_next_data,
+        cpu_next_dqm: system0.sdram_next_dqm,
+        blit_request: blitter0.request,
+        blit_write: blitter0.write,
+        blit_length: blitter0.length,
+        blit_address: blitter0.address,
+        blit_data: blitter0.data,
+        blit_next_data: blitter0.next_data,
+        ready: sdram0.ready,
+        valid: sdram0.read_valid,
+        fetch: sdram0.fetch
+    };
+
     let sdram0 = SDRAM {
         clk: sys_clk,
         rst: rst_reg,
-        start: system0.sdram_start,
-        write: system0.sdram_write,
-        length: system0.sdram_length,
-        address: system0.sdram_address,
-        data: system0.sdram_data,
-        dqm: system0.sdram_dqm,
+        start: arbiter.start,
+        write: arbiter.write,
+        length: arbiter.length,
+        address: arbiter.address,
+        data: arbiter.data,
+        dqm: arbiter.dqm,
+        next_data: arbiter.next_data,
+        next_dqm: arbiter.next_dqm,
         sdrc_data_r: sdrc0.O_sdrc_data,
         sdrc_init_done: sdrc0.O_sdrc_init_done,
         sdrc_cmd_ack: sdrc0.O_sdrc_cmd_ack
@@ -190,7 +270,7 @@ module Top(
     O_sdram_addr = sdrc0.O_sdram_addr;
     O_sdram_ba = sdrc0.O_sdram_ba;
 
-    let video_pll = Gowin_rPLL_video { clkin: clk };
+    let video_pll = VideoPLL { clkin: clk };
     let serial_clk = video_pll.clkout;
     let divider = CLKDIV<DIV_MODE: "5", GSREN: "false"> { RESETN: video_pll.lock, HCLKIN: serial_clk, CALIB: true };
     let pixel_clk = divider.CLKOUT;
@@ -203,13 +283,19 @@ module Top(
 
     let video0 = Video {
         cpu_clk: sys_clk,
+        cpu_rst: rst_reg,
         pixel_clk,
         video_rst: video_reset[1],
         text_write: system0.video_write,
         text_address: system0.video_address,
         text_data: system0.video_data,
         cursor: system0.video_cursor,
-        scroll: system0.video_scroll
+        scroll: system0.video_scroll,
+        mode: system0.video_mode,
+        base: system0.video_base,
+        dma_ready: arbiter.video_ready,
+        dma_valid: arbiter.video_valid,
+        dma_data: sdram0.read_data
     };
 
     let blue = video0.symbol_blue;

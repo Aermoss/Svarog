@@ -18,7 +18,7 @@
 
 enum Arbiter { Idle, DataFill, InstructionFill, Walk, Clean }
 enum Walker { Start, Probe, Probed, Request, Wait, Check }
-enum FetchTlb { Idle, Lookup, Second, SecondWait, Walk }
+enum FetchTlb { Idle, Lookup, Install, Second, SecondWait, Walk }
 
 module Memory(
     clk: in clock,
@@ -66,6 +66,8 @@ module Memory(
     io_word: in u32,
     io_access: out reg bool = false,
     io_address: out reg u32 = 0,
+    io_page: out reg bool = false,
+    io_text: out reg bool = false,
     io_write_enable: out reg u4 = 0,
     io_write_data: out reg u32 = 0,
 
@@ -83,6 +85,10 @@ module Memory(
     sdram_ready: in bool,
     sdram_valid: in bool,
     sdram_read_data: in u32,
+    sdram_fetch: in bool,
+    sdram_next_data: out u32,
+    sdram_next_dqm: out u4,
+    settled: out bool,
 
     #[if CORE_COUNT > 1]
     sdram_request: out bool,
@@ -148,12 +154,17 @@ module Memory(
     reg second_entries: [u27; 256];
     reg second_read: u27;
     reg second_busy: bool = false;
+    reg second_check: bool = false;
+    reg second_data: u27 = 0;
     reg second_for_data: bool = false;
     reg second_present: bool = false;
     reg second_page: u18 = 0;
     reg walk_stale: bool = false;
 
     reg itlb_page: u18 = 0;
+    reg itlb_found: bool = false;
+    reg itlb_found_frame: u11 = 0;
+    reg itlb_found_executable: bool = false;
     reg ifault_valid: bool = false;
     reg ifault_page: u18 = 0;
 
@@ -248,6 +259,8 @@ module Memory(
     reg dfill_victim_dirty: bool = false;
     reg fill_offset: u3 = 0;
     reg issued: bool = false;
+    reg ifill_last: bool = false;
+    reg dfill_last: bool = false;
 
     reg vtag_fix: bool = false;
     reg vtag_fix_set: u7 = 0;
@@ -310,6 +323,15 @@ module Memory(
     reg io_buffer: u32 = 0;
     reg io_buffer_valid: bool = false;
     reg io_buffer_address: u32 = 0;
+    reg m1_text_flag: bool = false;
+    reg m1_io_flag: bool = false;
+
+    if CORE_COUNT == 1 {
+        reg io_fill: bool = false;
+        reg io_fill_word: u32 = 0;
+        reg io_fill_address: u32 = 0;
+    }
+
     reg s_io_miss: bool = false;
     reg m1_sticky: bool = false;
     reg flash_busy: bool = false;
@@ -382,7 +404,7 @@ module Memory(
         push_address: if clean_push { cat(clean_frame, clean_set, clean_push_word) } else { p_physical },
         push_data: if clean_push { (if clean_way { port_word1 } else { port_word0 }) } else { p_data },
         push_dqm: if clean_push { 0 as u4 } else { !p_mask },
-        pop: drain
+        pop: drain || sdram_fetch
     };
 
     let drain = arbiter == Arbiter::Idle && !buffer.empty && sdram_ready;
@@ -403,7 +425,7 @@ module Memory(
     let f_itlb_miss = f_request && !f_held && f_window && !live_fault && !f_match;
 
     let ifill_write = arbiter == Arbiter::InstructionFill && issued && sdram_valid;
-    let ifill_done = ifill_write && fill_offset == 7;
+    let ifill_done = ifill_last;
     let itag_write0 = iclearing || (ifill_done && !ifill_way);
     let itag_write1 = iclearing || (ifill_done && ifill_way);
     let itag_index = if iclearing { iclear_index } else { ifill_index };
@@ -413,7 +435,7 @@ module Memory(
     let way_write_value = if ifill_done { ifill_way } else { way_fix_value };
 
     let dfill_write = arbiter == Arbiter::DataFill && issued && sdram_valid;
-    let dfill_done = dfill_write && fill_offset == 7;
+    let dfill_done = dfill_last;
     let p_cache_write = p_valid && p_hit;
     let coherent_index: u10 = if arbiter == Arbiter::Walk { walk_address[9:0] } else { cat(clean_set, clean_word) };
     let dport: u10 = if dfill_write { cat(dfill_index, fill_offset) } else if p_cache_write { p_address[11:2] } else { coherent_index };
@@ -447,8 +469,8 @@ module Memory(
     let m1_region = m1_address[31:30];
     let m1_window = m1_region == 3;
     let m1_cached = m1_region[0];
-    let m1_text = m1_address[31:14] == 2;
-    let m1_io = m1_region == 0 && (m1_address[31:8] == 0xFF || m1_text);
+    let m1_text = m1_text_flag;
+    let m1_io = m1_io_flag;
     let m1_flash = m1_region == 2;
     let m1_bram = m1_region == 0 && !m1_io;
     let m1_frame = if m1_window { dtlb_frame } else { m1_address[22:12] };
@@ -470,8 +492,9 @@ module Memory(
     let raw_word = if m1_cached { cached_word } else { uncached_word };
     let shifted = raw_word >> cat(m1_address[1:0], 0 as u3);
     let m1_index = m1_address[11:2];
-    let m1_conflict = (store_commit && s_address[11:2] == m1_index) || (p_valid && (p_bram || p_hit) && p_address[11:2] == m1_index) ||
-        (last_valid && last_index == m1_index) || (m1_bram && bram_skip) || (m1_io && ((s_access && s_io) || io_access || io_last)) ||
+    let m1_data_conflict = (store_commit && s_address[11:2] == m1_index) || (p_valid && (p_bram || p_hit) && p_address[11:2] == m1_index) ||
+        (last_valid && last_index == m1_index) || (m1_bram && bram_skip);
+    let m1_conflict = (m1_load && m1_data_conflict) || (m1_io && ((s_access && s_io) || io_access || io_last)) ||
         (CORE_COUNT > 1 && ((snoop_drop && m1_address[11:5] == clean_set) || (drop_last && m1_address[11:5] == drop_set)));
     let m1_flash_miss = m1_flash && !(flash_valid && flash_word_address == m1_address[23:2]);
 
@@ -498,12 +521,12 @@ module Memory(
     let clean_need = if clean_for_data { dfill_victim_dirty } else { clean_need0 || clean_need1 };
     let clean_choice = if clean_for_data { dfill_way } else { clean_need1 };
 
-    let second_data_request = s_access && s_tlb_wait && !s_second_done && !second_busy;
-    let second_fetch_request = itlb_state == FetchTlb::Second && !second_busy && !second_data_request;
+    let second_data_request = s_access && s_tlb_wait && !s_second_done && !second_busy && !second_check;
+    let second_fetch_request = itlb_state == FetchTlb::Second && !second_busy && !second_check && !second_data_request;
     let second_lookup = if second_data_request { s_address[29:12] } else { itlb_page };
     let second_write = walk_finish && walk_success && !walk_stale;
-    let second_hit = second_present && second_read[26:17] == second_page[17:8] && second_read[16:13] == asid;
-    let second_install = second_busy && second_hit && !second_write;
+    let second_hit = second_present && second_data[26:17] == second_page[17:8] && second_data[16:13] == asid;
+    let second_install = second_check && second_hit && !second_write;
 
     fetch_fault = if f_held { held_fault } else { live_fault };
     fetch_hit = if f_held { held_hit } else { live_hit };
@@ -521,6 +544,9 @@ module Memory(
     sdram_address = sdram_address_value;
     sdram_data = sdram_data_value;
     sdram_dqm = sdram_dqm_value;
+    sdram_next_data = buffer.head_data;
+    sdram_next_dqm = buffer.head_dqm;
+    settled = quiet;
 
     if CORE_COUNT > 1 {
         let m1_tx_miss = m1_region == 0 && !m1_io_hit;
@@ -662,6 +688,7 @@ module Memory(
             Arbiter::Idle => {
                 sdram_start_value = drain;
                 sdram_write_value = true;
+                sdram_length_value = buffer.run;
                 sdram_dqm_value = buffer.head_dqm;
             },
             Arbiter::DataFill => {
@@ -909,8 +936,15 @@ module Memory(
     }
 
     seq {
+        if !data_hold {
+            m1_text_flag <- data_address[31:14] == 2;
+            m1_io_flag <- data_address[31:30] == 0 && (data_address[31:8] == 0xFF || data_address[31:14] == 2);
+        }
+
         io_access <- m2_commit && s_io;
         io_address <- s_address;
+        io_page <- s_address[31:8] == 0xFF;
+        io_text <- s_address[31:14] == 2;
         io_write_enable <- if s_store { store_mask } else { 0 };
         io_write_data <- store_data;
         io_last <- io_access;
@@ -931,12 +965,18 @@ module Memory(
                 tx_write_enable <- if s_store { store_mask } else { 0 };
                 tx_write_data <- store_data;
             }
-        } else if m2_retry && s_io_miss && !io_access {
-            io_buffer <- io_word;
-            io_buffer_address <- s_address;
-            io_buffer_valid <- true;
-        } else if (m2_commit && s_io && s_load) || (io_access && io_write_enable != 0) {
-            io_buffer_valid <- false;
+        } else {
+            io_fill <- m2_retry && s_io_miss && !io_access;
+            io_fill_word <- io_word;
+            io_fill_address <- s_address;
+
+            if io_fill {
+                io_buffer <- io_fill_word;
+                io_buffer_address <- io_fill_address;
+                io_buffer_valid <- true;
+            } else if (m2_commit && s_io && s_load) || (io_access && io_write_enable != 0) {
+                io_buffer_valid <- false;
+            }
         }
 
         if !fetch_hold {
@@ -1030,12 +1070,19 @@ module Memory(
         }
 
         if itlb_state == FetchTlb::Lookup {
-            if itlb_hit {
+            itlb_found <- itlb_hit;
+            itlb_found_frame <- itlb_frame;
+            itlb_found_executable <- itlb_executable;
+            itlb_state <- FetchTlb::Install;
+        }
+
+        if itlb_state == FetchTlb::Install {
+            if itlb_found {
                 utlb_valid[utlb_next] <- true;
                 utlb_asid[utlb_next] <- asid;
                 utlb_page[utlb_next] <- itlb_page;
-                utlb_frame[utlb_next] <- itlb_frame;
-                utlb_executable[utlb_next] <- itlb_executable;
+                utlb_frame[utlb_next] <- itlb_found_frame;
+                utlb_executable[utlb_next] <- itlb_found_executable;
                 utlb_next <- utlb_next + 1;
                 itlb_state <- FetchTlb::Idle;
             } else {
@@ -1056,13 +1103,19 @@ module Memory(
 
         if second_busy {
             second_busy <- false;
+            second_check <- true;
+            second_data <- second_read;
+        }
+
+        if second_check {
+            second_check <- false;
 
             if second_for_data {
                 if second_hit {
                     s_tlb_wait <- false;
                     s_tlb_retry <- true;
-                    s_frame <- second_read[12:2];
-                    s_fault <- s_store && !second_read[1];
+                    s_frame <- second_data[12:2];
+                    s_fault <- s_store && !second_data[1];
                 } else {
                     s_second_done <- true;
                 }
@@ -1070,8 +1123,8 @@ module Memory(
                 utlb_valid[utlb_next] <- true;
                 utlb_asid[utlb_next] <- asid;
                 utlb_page[utlb_next] <- second_page;
-                utlb_frame[utlb_next] <- second_read[12:2];
-                utlb_executable[utlb_next] <- second_read[0];
+                utlb_frame[utlb_next] <- second_data[12:2];
+                utlb_executable[utlb_next] <- second_data[0];
                 utlb_next <- utlb_next + 1;
                 itlb_state <- FetchTlb::Idle;
             } else {
@@ -1083,9 +1136,9 @@ module Memory(
             tlb_valid[tlb_next] <- true;
             tlb_asid[tlb_next] <- asid;
             tlb_page[tlb_next] <- second_page;
-            tlb_frame[tlb_next] <- second_read[12:2];
-            tlb_writable[tlb_next] <- second_read[1];
-            tlb_executable[tlb_next] <- second_read[0];
+            tlb_frame[tlb_next] <- second_data[12:2];
+            tlb_writable[tlb_next] <- second_data[1];
+            tlb_executable[tlb_next] <- second_data[0];
             tlb_next <- tlb_next + 1;
         }
 
@@ -1161,6 +1214,8 @@ module Memory(
             p_push <- s_cached && !s_hit;
         }
 
+        ifill_last <- ifill_write && fill_offset == 6;
+        dfill_last <- dfill_write && fill_offset == 6;
         dfill_go <- dfill_ready;
         ifill_go <- ifill_ready;
         ifill_clean_go <- ifill_clean;
@@ -1466,6 +1521,7 @@ module Memory(
             utlb_valid <- 0;
             second_valid <- 0;
             second_busy <- false;
+            second_check <- false;
             itlb_state <- FetchTlb::Idle;
 
             if arbiter == Arbiter::Walk {

@@ -1,0 +1,93 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+module SDRAMArbiter(
+    clk: in clock,
+    rst: in reset,
+
+    video_request: in bool,
+    video_length: in u6,
+    video_address: in u21,
+    video_ready: out bool,
+    video_valid: out bool,
+
+    cpu_start: in bool,
+    cpu_write: in bool,
+    cpu_length: in u3,
+    cpu_address: in u21,
+    cpu_data: in u32,
+    cpu_dqm: in u4,
+    cpu_next_data: in u32,
+    cpu_next_dqm: in u4,
+    cpu_ready: out bool,
+    cpu_valid: out bool,
+    cpu_fetch: out bool,
+
+    blit_request: in bool,
+    blit_write: in bool,
+    blit_length: in u6,
+    blit_address: in u21,
+    blit_data: in u32,
+    blit_next_data: in u32,
+    blit_granted: out bool,
+    blit_valid: out bool,
+    blit_fetch: out bool,
+
+    start: out bool,
+    write: out bool,
+    length: out u6,
+    address: out u21,
+    data: out u32,
+    dqm: out u4,
+    next_data: out u32,
+    next_dqm: out u4,
+    ready: in bool,
+    valid: in bool,
+    fetch: in bool
+) {
+    reg video_owner: bool = false;
+    reg blit_owner: bool = false;
+    reg blit_turn: bool = false;
+
+    let blit_go = blit_turn && blit_request && !video_request;
+    let granted = ready && (video_request || cpu_start || blit_go);
+
+    video_ready = ready;
+    cpu_ready = ready && !video_request && !blit_turn;
+    blit_granted = ready && blit_go;
+    start = granted;
+    write = !video_request && (if blit_turn { blit_write } else { cpu_write });
+    length = if video_request { video_length } else if blit_turn { blit_length } else { cpu_length as u6 };
+    address = if video_request { video_address } else if blit_turn { blit_address } else { cpu_address };
+    data = if blit_turn { blit_data } else { cpu_data };
+    dqm = if video_request || blit_turn { 0 } else { cpu_dqm };
+    video_valid = valid && video_owner;
+    cpu_valid = valid && !video_owner && !blit_owner;
+    blit_valid = valid && blit_owner;
+    cpu_fetch = fetch && !blit_owner;
+    blit_fetch = fetch && blit_owner;
+    next_data = if blit_owner { blit_next_data } else { cpu_next_data };
+    next_dqm = if blit_owner { 0 } else { cpu_next_dqm };
+
+    seq {
+        if granted {
+            video_owner <- video_request;
+            blit_owner <- blit_go;
+        }
+
+        blit_turn <- blit_request && ready && !cpu_start && !video_request && !blit_turn;
+    }
+}
