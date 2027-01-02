@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 Yusuf Rençber
+ * Copyright 2026-2027 Yusuf Rençber
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,7 +26,7 @@ use src::Linker::Linker::Linker;
 
 fn PrintVersion(executable: String) {
     WriteLine("Unversioned build of " + executable + ".");
-    WriteLine("Copyright (c) 2026 Yusuf Rençber.");
+    WriteLine("Copyright (c) 2026-2027 Yusuf Rençber.");
     WriteLine("Licensed under the Apache License, Version 2.0.");
     WriteLine("See the LICENSE file for details.");
 }

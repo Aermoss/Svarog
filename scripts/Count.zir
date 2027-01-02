@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 Yusuf Rençber
+ * Copyright 2026-2027 Yusuf Rençber
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -67,7 +67,7 @@ fn ProcessDirectory(directory: &String, stats: &mut Stats) {
             } else {
                 stats.other_counts[path.ToString()] = lines;
             }
-        } else if path.Extension() == "sv" {
+        } else if path.Extension() == "vel" || path.Extension() == "sv" {
             stats.hardware_counts[path.ToString()] = GetLineCount(path.Text());
         } else if path.Extension() == "s" {
             if entry.name != "program.s" {
